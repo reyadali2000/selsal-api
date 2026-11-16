@@ -21,6 +21,12 @@ namespace WadiAlAin.Api.Controllers
         [HttpGet("logs")]
         public async Task<ActionResult<Result<IEnumerable<AuditLog>>>> GetLogs([FromQuery] string? entityType, [FromQuery] int? entityId)
         {
+            var role = (User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? string.Empty).Trim();
+            var normalized = role.ToLowerInvariant().Replace("_", string.Empty).Replace(" ", string.Empty);
+            bool isAllowed = normalized is "admin" or "generalmanager" or "qualitymanager";
+            if (!isAllowed)
+                return StatusCode(403, Result<IEnumerable<AuditLog>>.Fail("غير مصرح: عرض سجل التدقيق متاح للإدارة فقط."));
+
             var logs = await _auditService.GetAuditLogsAsync(entityType, entityId);
             return Ok(Result<IEnumerable<AuditLog>>.Ok(logs));
         }

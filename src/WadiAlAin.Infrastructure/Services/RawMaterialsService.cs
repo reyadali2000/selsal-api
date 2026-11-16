@@ -11,10 +11,12 @@ namespace WadiAlAin.Infrastructure.Services
     public class RawMaterialsService : IRawMaterialsService
     {
         private readonly IDbConnectionFactory _db;
+        private readonly IAuditService _audit;
 
-        public RawMaterialsService(IDbConnectionFactory db)
+        public RawMaterialsService(IDbConnectionFactory db, IAuditService audit)
         {
             _db = db;
+            _audit = audit;
         }
 
         public async Task<IEnumerable<dynamic>> GetReportsAsync(int? branchId)
@@ -32,7 +34,7 @@ namespace WadiAlAin.Infrastructure.Services
             return await conn.QueryAsync<dynamic>(sql, new { BranchId = branchId });
         }
 
-        public async Task<Result<dynamic>> GetReportDetailsAsync(int id)
+        public async Task<Result<dynamic>> GetReportDetailsAsync(int id, int? effectiveBranchId = null)
         {
             using var conn = _db.CreateConnection();
             var report = await conn.QuerySingleOrDefaultAsync<dynamic>(
@@ -41,16 +43,32 @@ namespace WadiAlAin.Infrastructure.Services
             if (report == null)
                 return Result<dynamic>.Fail("لم يتم العثور على التقرير.");
 
+            if (effectiveBranchId.HasValue)
+            {
+                int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)report.branch_id);
+                if (recBranch != effectiveBranchId.Value)
+                    return Result<dynamic>.Fail("غير مصرح لك بالاطلاع على تقارير تابعة لمصنع آخر.");
+            }
+
             var general = await conn.QueryAsync<dynamic>(
                 "SELECT * FROM RawMaterialGeneralResults WHERE report_id = @ReportId", new { ReportId = id });
 
             var annex = await conn.QueryAsync<dynamic>(
                 "SELECT * FROM RawMaterialAnnexResults WHERE report_id = @ReportId", new { ReportId = id });
 
-            return Result<dynamic>.Ok(new { Report = report, GeneralResults = general, AnnexResults = annex });
+            var approvals = await conn.QueryAsync<dynamic>(
+                "SELECT * FROM report_approvals WHERE entity_type = 'RawMaterial' AND record_id = @ReportId ORDER BY id",
+                new { ReportId = id });
+
+            return Result<dynamic>.Ok(new { Report = report, GeneralResults = general, AnnexResults = annex, Approvals = approvals });
         }
 
-        public async Task<Result<int>> SaveReportAsync(System.Text.Json.JsonElement body)
+        public async Task<Result<int>> SaveReportAsync(
+            JsonElement body,
+            int? effectiveBranchId = null,
+            int userId = 0,
+            string username = "",
+            string role = "")
         {
             using var conn = _db.CreateConnection();
             conn.Open();
@@ -58,8 +76,8 @@ namespace WadiAlAin.Infrastructure.Services
 
             try
             {
-                System.Text.Json.JsonElement reportElem = body;
-                if (body.ValueKind == System.Text.Json.JsonValueKind.Object && body.TryGetProperty("report", out var nestedRep))
+                JsonElement reportElem = body;
+                if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("report", out var nestedRep))
                 {
                     reportElem = nestedRep;
                 }
@@ -91,6 +109,9 @@ namespace WadiAlAin.Infrastructure.Services
                 string dateStr = reportElem.GetString("dateStr", "date_str", "received_date", "");
                 string timeStr = reportElem.GetString("timeStr", "time_str", null, "");
                 int branchId = reportElem.GetInt("branchId", "branch_id", 1);
+                if (effectiveBranchId.HasValue)
+                    branchId = effectiveBranchId.Value;
+
                 string branchName = reportElem.GetString("branchName", "branch_name", null, "مصنع أرتل");
 
                 string? labResponsibleName = reportElem.GetStringOrNull("labResponsibleName", "lab_responsible_name");
@@ -114,11 +135,56 @@ namespace WadiAlAin.Infrastructure.Services
                 string? gmDecisionAt = reportElem.GetStringOrNull("gmDecisionAt", "gm_decision_at");
                 string? gmDecisionNotes = reportElem.GetStringOrNull("gmDecisionNotes", "gm_decision_notes");
 
-                bool existsInDb = reportId > 0 &&
-                    (await conn.ExecuteScalarAsync<int>("SELECT COUNT(1) FROM RawMaterialReports WHERE id = @reportId", new { reportId }, trans)) > 0;
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role, effectiveBranchId);
+                if (!secCtx.IsActive)
+                    return Result<int>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+
+                var caps = secCtx.Capabilities;
+                var enforcedBranchId = secCtx.GetEffectiveBranchId(effectiveBranchId);
+                if (enforcedBranchId.HasValue)
+                    branchId = enforcedBranchId.Value;
+
+                var existingRow = reportId > 0
+                    ? await conn.QuerySingleOrDefaultAsync<dynamic>(
+                        "SELECT id, branch_id, approval_status FROM RawMaterialReports WHERE id = @reportId",
+                        new { reportId }, trans)
+                    : null;
+
+                bool existsInDb = existingRow != null;
+                bool canSave = secCtx.HasAnyPermission("create_raw_material_reports", "fill_rpt_raw_material") ||
+                               (existsInDb && (secCtx.HasPermission("edit_reports") || caps.CanCorrectiveSubmit));
+                if (!canSave)
+                    return Result<int>.Fail("غير مصرح: لا تملك صلاحية إنشاء أو تعديل تقارير فحص المواد الخام.");
+
+                string existingStatus = "Draft";
+                bool isResubmission = false;
+                bool isNewReviewCycle = false;
 
                 if (existsInDb)
                 {
+                    if (enforcedBranchId.HasValue)
+                    {
+                        int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existingRow!.branch_id);
+                        if (recBranch != enforcedBranchId.Value)
+                            return Result<int>.Fail("غير مصرح لك بتعديل تقرير تابع لمصنع آخر.");
+                    }
+
+                    existingStatus = !string.IsNullOrWhiteSpace((string?)existingRow!.approval_status)
+                        ? ((string)existingRow.approval_status).Trim()
+                        : "Draft";
+
+                    bool isEditable = existingStatus is "Draft" or "مسودة"
+                        or "Rejected" or "Returned" or "Corrective_In_Progress";
+
+                    if (!isEditable && !caps.IsAdmin)
+                        return Result<int>.Fail($"لا يمكن تعديل بيانات التقرير في حالته الحالية ({existingStatus}).");
+
+                    isNewReviewCycle = (existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
+                                       (approvalStatus is "Pending_Lab" or "Pending_QS" or "Pending_QM" or "Approved");
+                    isResubmission = isNewReviewCycle ||
+                                     ((existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
+                                      approvalStatus == "Pending_QM_Decision");
+
                     await conn.ExecuteAsync(@"
                         UPDATE RawMaterialReports SET
                             category_key = @categoryKey, annex_code = @annexCode, annex_title = @annexTitle,
@@ -129,14 +195,15 @@ namespace WadiAlAin.Infrastructure.Services
                             action_hold = @actionHold, action_reject = @actionReject, action_return_to_supplier = @actionReturnToSupplier, action_ncr = @actionNcr,
                             ncr_number = @ncrNumber, general_notes = @generalNotes, annex_notes = @annexNotes,
                             approval_status = @approvalStatus, branch_id = @branchId, branch_name = @branchName,
-                            lab_responsible_name = COALESCE(@labResponsibleName, lab_responsible_name),
-                            lab_responsible_at = COALESCE(@labResponsibleAt, lab_responsible_at),
-                            qm_approved_by = COALESCE(@qmApprovedBy, qm_approved_by),
-                            qm_approved_at = COALESCE(@qmApprovedAt, qm_approved_at),
-                            gm_approved_by = COALESCE(@gmApprovedBy, gm_approved_by),
-                            gm_approved_at = COALESCE(@gmApprovedAt, gm_approved_at),
-                            rejected_by = COALESCE(@rejectedBy, rejected_by),
-                            rejection_reason = COALESCE(@rejectionReason, rejection_reason),
+                            lab_responsible_name = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@labResponsibleName, lab_responsible_name) END,
+                            lab_responsible_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@labResponsibleAt, lab_responsible_at) END,
+                            qm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@qmApprovedBy, qm_approved_by) END,
+                            qm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@qmApprovedAt, qm_approved_at) END,
+                            gm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmApprovedBy, gm_approved_by) END,
+                            gm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmApprovedAt, gm_approved_at) END,
+                            rejected_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@rejectedBy, rejected_by) END,
+                            rejected_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE rejected_at END,
+                            rejection_reason = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@rejectionReason, rejection_reason) END,
                             rejection_category = COALESCE(@rejectionCategory, rejection_category),
                             severity_level = COALESCE(@severityLevel, severity_level),
                             rejection_notes = COALESCE(@rejectionNotes, rejection_notes),
@@ -145,22 +212,57 @@ namespace WadiAlAin.Infrastructure.Services
                             corrective_action = COALESCE(@correctiveAction, corrective_action),
                             corrective_owner = COALESCE(@correctiveOwner, corrective_owner),
                             corrective_due_date = COALESCE(@correctiveDueDate, corrective_due_date),
-                            gm_decision = COALESCE(@gmDecision, gm_decision),
-                            gm_decision_by = COALESCE(@gmDecisionBy, gm_decision_by),
-                            gm_decision_at = COALESCE(@gmDecisionAt, gm_decision_at),
-                            gm_decision_notes = COALESCE(@gmDecisionNotes, gm_decision_notes)
+                            gm_decision = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecision, gm_decision) END,
+                            gm_decision_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionBy, gm_decision_by) END,
+                            gm_decision_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionAt, gm_decision_at) END,
+                            gm_decision_notes = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionNotes, gm_decision_notes) END
                         WHERE id = @reportId",
-                        new {
+                        new
+                        {
                             categoryKey, annexCode, annexTitle, dateStr, timeStr, supplierName, poNumber, materialName, receiptNumber,
                             receivedQuantity, inspectedQuantity, acceptedQuantity, rejectedQuantity, inspectorName, batchNumber, qualityDecision,
                             actionHold, actionReject, actionReturnToSupplier, actionNcr, ncrNumber, generalNotes, annexNotes, approvalStatus,
-                            branchId, branchName, labResponsibleName, labResponsibleAt, qmApprovedBy, qmApprovedAt, gmApprovedBy, gmApprovedAt,
-                            rejectedBy, rejectionReason, rejectionCategory, severityLevel, rejectionNotes, affectedProducts, immediateAction,
-                            correctiveAction, correctiveOwner, correctiveDueDate, gmDecision, gmDecisionBy, gmDecisionAt, gmDecisionNotes, reportId
+                            branchId, branchName,
+                            labResponsibleName = isNewReviewCycle ? null : labResponsibleName,
+                            labResponsibleAt = isNewReviewCycle ? null : labResponsibleAt,
+                            qmApprovedBy = isNewReviewCycle ? null : qmApprovedBy,
+                            qmApprovedAt = isNewReviewCycle ? null : qmApprovedAt,
+                            gmApprovedBy = isNewReviewCycle ? null : gmApprovedBy,
+                            gmApprovedAt = isNewReviewCycle ? null : gmApprovedAt,
+                            rejectedBy = isNewReviewCycle ? null : rejectedBy,
+                            rejectionReason = isNewReviewCycle ? null : rejectionReason,
+                            rejectionCategory, severityLevel, rejectionNotes, affectedProducts, immediateAction,
+                            correctiveAction, correctiveOwner, correctiveDueDate,
+                            gmDecision = isNewReviewCycle ? null : gmDecision,
+                            gmDecisionBy = isNewReviewCycle ? null : gmDecisionBy,
+                            gmDecisionAt = isNewReviewCycle ? null : gmDecisionAt,
+                            gmDecisionNotes = isNewReviewCycle ? null : gmDecisionNotes,
+                            clearStamps = isNewReviewCycle ? 1 : 0,
+                            reportId
                         }, trans);
 
                     await conn.ExecuteAsync("DELETE FROM RawMaterialGeneralResults WHERE report_id = @reportId", new { reportId }, trans);
                     await conn.ExecuteAsync("DELETE FROM RawMaterialAnnexResults WHERE report_id = @reportId", new { reportId }, trans);
+
+                    if (isResubmission)
+                    {
+                        var actorCtx = await ApprovalSecurityHelper.ResolveActorAndSignatureAsync(conn, trans, userId, username, role);
+                        await ApprovalSecurityHelper.InsertApprovalHistoryAsync(
+                            conn,
+                            trans,
+                            "RawMaterial",
+                            reportId,
+                            null,
+                            approvalStatus == "Pending_QM_Decision" ? "رفع الإجراء التصحيحي" : "إعادة إرسال بعد التعديل",
+                            "Resubmitted",
+                            actorCtx,
+                            role,
+                            DateTime.UtcNow.ToString("o"),
+                            "تم تعديل التقرير وإعادة إرساله للاعتماد",
+                            existingStatus,
+                            approvalStatus,
+                            ApprovalSecurityHelper.ComputeSha256Hex($"{materialName}|{batchNumber}|{poNumber}|{approvalStatus}"));
+                    }
                 }
                 else
                 {
@@ -185,7 +287,8 @@ namespace WadiAlAin.Infrastructure.Services
                             @gmDecision, @gmDecisionBy, @gmDecisionAt, @gmDecisionNotes
                         );
                         SELECT CAST(SCOPE_IDENTITY() AS INT);",
-                        new {
+                        new
+                        {
                             categoryKey, annexCode, annexTitle, createdAt, dateStr, timeStr, supplierName, poNumber, materialName, receiptNumber,
                             receivedQuantity, inspectedQuantity, acceptedQuantity, rejectedQuantity, inspectorName, batchNumber, qualityDecision,
                             actionHold, actionReject, actionReturnToSupplier, actionNcr, ncrNumber, generalNotes, annexNotes, approvalStatus,
@@ -195,11 +298,11 @@ namespace WadiAlAin.Infrastructure.Services
                         }, trans);
                 }
 
-                System.Text.Json.JsonElement itemsElem = default;
-                if (body.TryGetProperty("items", out var itArr) && itArr.ValueKind == System.Text.Json.JsonValueKind.Array) itemsElem = itArr;
-                else if (reportElem.TryGetProperty("items", out var itArr2) && itArr2.ValueKind == System.Text.Json.JsonValueKind.Array) itemsElem = itArr2;
+                JsonElement itemsElem = default;
+                if (body.TryGetProperty("items", out var itArr) && itArr.ValueKind == JsonValueKind.Array) itemsElem = itArr;
+                else if (reportElem.TryGetProperty("items", out var itArr2) && itArr2.ValueKind == JsonValueKind.Array) itemsElem = itArr2;
 
-                if (itemsElem.ValueKind == System.Text.Json.JsonValueKind.Array)
+                if (itemsElem.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var item in itemsElem.EnumerateArray())
                     {
@@ -229,6 +332,21 @@ namespace WadiAlAin.Infrastructure.Services
                 }
 
                 trans.Commit();
+
+                try
+                {
+                    string auditAction = isResubmission ? "ResubmitReport" : (existsInDb ? "UpdateReport" : "CreateReport");
+                    await _audit.LogActionAsync(
+                        "RawMaterialReport",
+                        reportId,
+                        auditAction,
+                        userId > 0 ? userId : null,
+                        string.IsNullOrWhiteSpace(username) ? null : username,
+                        existsInDb ? JsonSerializer.Serialize(new { approval_status = existingStatus }) : null,
+                        JsonSerializer.Serialize(new { material_name = materialName, batch_number = batchNumber, approval_status = approvalStatus }));
+                }
+                catch { }
+
                 return Result<int>.Ok(reportId, "تم حفظ تقرير المواد الخام بنجاح.");
             }
             catch (Exception ex)
@@ -238,124 +356,303 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<bool>> UpdateReportStatusAsync(int id, UpdateStatusRequest dto)
+        public async Task<Result<bool>> UpdateReportStatusAsync(
+            int id,
+            UpdateStatusRequest dto,
+            int? effectiveBranchId = null,
+            int userId = 0,
+            string username = "",
+            string role = "")
         {
             using var conn = _db.CreateConnection();
-            string status = dto.Status;
-            string? approvedBy = dto.ApprovedBy;
-            string? rejectionReason = dto.RejectionReason;
+            conn.Open();
+            using var trans = conn.BeginTransaction();
 
-            string sql = "UPDATE RawMaterialReports SET approval_status = @Status";
+            try
+            {
+                var existing = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                    "SELECT * FROM RawMaterialReports WHERE id = @Id", new { Id = id }, trans);
 
-            if (status == "Pending_QM")
-            {
-                // اعتماد مشرف الجودة وتحويله لمدير الجودة
-                sql += ", lab_responsible_name = COALESCE(@ApprovedBy, lab_responsible_name), lab_responsible_at = @Now";
-            }
-            else if (status == "Approved_QM" || status == "Pending_GM" || status == "Approved_Stage1_QM" || status == "Approved_Micro_QM" || status == "Pending_Micro_QM")
-            {
-                // اعتماد مدير الجودة وتحويله لمدير المصنع
-                sql += ", qm_approved_by = @ApprovedBy, qm_approved_at = @Now";
-            }
-            else if (status == "Approved_GM" || status == "Approved" || status == "Approved_Stage1_GM" || status == "Approved_Micro_GM" || status == "Pending_Micro_GM")
-            {
-                // الاعتماد النهائي من مدير المصنع
-                sql += ", gm_approved_by = @ApprovedBy, gm_approved_at = @Now";
-            }
-            else if (status == "Closed")
-            {
-                // اعتماد الإجراء التصحيحي وإغلاق التقرير نهائياً من مدير المصنع
-                sql += ", gm_approved_by = COALESCE(@ApprovedBy, gm_approved_by), gm_approved_at = @Now, gm_decision = COALESCE(@GmDecision, 'Approved'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now";
-                if (!string.IsNullOrEmpty(dto.GmDecisionNotes) || !string.IsNullOrEmpty(rejectionReason))
+                if (existing == null)
+                    return Result<bool>.Fail("لم يتم العثور على تقرير المواد الأولية.");
+
+                if (effectiveBranchId.HasValue)
                 {
-                    sql += ", gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
+                    int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existing.branch_id);
+                    if (recBranch != effectiveBranchId.Value)
+                        return Result<bool>.Fail("غير مصرح لك باعتماد أو رفض تقارير تابعة لمصنع آخر.");
                 }
-            }
-            else if (status == "Rejected_By_GM")
-            {
-                // رفض الإجراء التصحيحي من قبل مدير المصنع
-                sql += ", gm_decision = COALESCE(@GmDecision, 'Rejected'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now, gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
-            }
-            else if (status == "Rejected_Final")
-            {
-                // الرفض النهائي القاطع
-                sql += ", gm_decision = COALESCE(@GmDecision, 'Rejected'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now, gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
-                if (!string.IsNullOrEmpty(rejectionReason)) sql += ", rejection_reason = COALESCE(rejection_reason, @RejectionReason)";
-                if (!string.IsNullOrEmpty(approvedBy)) sql += ", rejected_by = COALESCE(rejected_by, @ApprovedBy), rejected_at = COALESCE(rejected_at, @Now)";
-            }
-            else if (status == "Pending_GM_Decision")
-            {
-                // اعتماد الإجراء التصحيحي من مدير الجودة وتحويله لقرار مدير المصنع
-                if (!string.IsNullOrEmpty(approvedBy))
-                    sql += ", qm_approved_by = COALESCE(@ApprovedBy, qm_approved_by), qm_approved_at = @Now";
-            }
-            else if (status == "Pending_QM_Decision")
-            {
-                // رفع الإجراء التصحيحي من أخصائي الجودة لمراجعة مدير الجودة — لا نغير rejected_by الأصلي
-            }
-            else if (status == "Rejected" || status == "Corrective_In_Progress" || status == "Returned")
-            {
-                if (!string.IsNullOrEmpty(rejectionReason)) sql += ", rejection_reason = @RejectionReason";
-                if (!string.IsNullOrEmpty(approvedBy) && (status == "Rejected" || status == "Returned" || !string.IsNullOrEmpty(rejectionReason)))
+
+                string previousStatus = !string.IsNullOrWhiteSpace((string?)existing.approval_status)
+                    ? ((string)existing.approval_status).Trim()
+                    : "Draft";
+
+                if (!string.IsNullOrWhiteSpace(dto.ExpectedCurrentStatus) &&
+                    !string.Equals(dto.ExpectedCurrentStatus.Trim(), previousStatus, StringComparison.OrdinalIgnoreCase))
                 {
-                    sql += ", rejected_by = COALESCE(rejected_by, @ApprovedBy), rejected_at = COALESCE(rejected_at, @Now)";
+                    return Result<bool>.Fail($"تغيرت حالة التقرير من ({dto.ExpectedCurrentStatus.Trim()}) إلى ({previousStatus}) من قبل مستخدم آخر، يرجى تحديث الصفحة.");
                 }
+
+                string finalStatus = ApprovalSecurityHelper.NormalizeTargetStatus(dto.Status, dto.GmDecision, previousStatus);
+                if (string.IsNullOrWhiteSpace(finalStatus))
+                    return Result<bool>.Fail("يرجى تحديد حالة الاعتماد المطلوبة.");
+
+                if (ApprovalSecurityHelper.IsTerminalStatus(previousStatus))
+                    return Result<bool>.Fail($"لا يمكن تنفيذ أي إجراء لأن التقرير في حالة نهائية مغلقة ({previousStatus}).");
+
+                if (!ApprovalSecurityHelper.IsValidTransition(previousStatus, finalStatus))
+                    return Result<bool>.Fail($"انتقال الحالة من ({previousStatus}) إلى ({finalStatus}) غير مسموح به.");
+
+                bool isRejection = ApprovalSecurityHelper.IsRejectionTransition(previousStatus, finalStatus, dto.GmDecision);
+                string action = finalStatus == "Returned" ? "Returned" : (isRejection ? "Rejected" : "Approved");
+
+                bool isSpecialistCorrective = !isRejection &&
+                    (previousStatus is "Rejected" or "Corrective_In_Progress") &&
+                    (finalStatus is "Corrective_In_Progress" or "Pending_QM_Decision" or "Pending_GM_Decision");
+
+                if (!string.IsNullOrWhiteSpace(role) || userId > 0)
+                {
+                    var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
+                    if (!ApprovalSecurityHelper.CanActOnStage(caps, previousStatus, action, isSpecialistCorrective))
+                        return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية تنفيذ هذا الإجراء في المرحلة الحالية ({previousStatus}).");
+                }
+
+                if (action == "Rejected" &&
+                    string.IsNullOrWhiteSpace(dto.RejectionReason) &&
+                    string.IsNullOrWhiteSpace(dto.GmDecisionNotes) &&
+                    string.IsNullOrWhiteSpace(dto.RejectionNotes))
+                {
+                    return Result<bool>.Fail("يرجى كتابة سبب الرفض أو الملاحظات قبل المتابعة.");
+                }
+
+                var actorCtx = await ApprovalSecurityHelper.ResolveActorAndSignatureAsync(conn, trans, userId, username, role);
+                string? approvedBy = userId > 0 ? actorCtx.ActorStamp : dto.ApprovedBy;
+                string? gmDecisionBy = userId > 0 && (!string.IsNullOrEmpty(dto.GmDecision) || finalStatus is "Closed" or "Rejected_By_GM" or "Rejected_Final")
+                    ? actorCtx.ActorStamp
+                    : dto.GmDecisionBy;
+                string? rejectionReason = dto.RejectionReason;
+
+                int dbRejectionCount = (int?)existing.rejection_count ?? 0;
+                int? rejectionCount = isRejection
+                    ? ApprovalSecurityHelper.ComputeNextRejectionCount(dbRejectionCount, previousStatus, finalStatus)
+                    : dto.RejectionCount;
+
+                string nowIso = DateTime.UtcNow.ToString("o");
+                var genRows = await conn.QueryAsync<dynamic>(
+                    "SELECT item_id, is_compliant, result_value FROM RawMaterialGeneralResults WHERE report_id = @Id ORDER BY id",
+                    new { Id = id }, trans);
+                var annexRows = await conn.QueryAsync<dynamic>(
+                    "SELECT item_id, is_compliant, result_value FROM RawMaterialAnnexResults WHERE report_id = @Id ORDER BY id",
+                    new { Id = id }, trans);
+                string docHash = ApprovalSecurityHelper.ComputeSha256Hex(
+                    JsonSerializer.Serialize(new { report_id = id, batch = (string?)existing.batch_number, genRows, annexRows }));
+
+                string stepName = action switch
+                {
+                    "Rejected" => "رفض",
+                    "Returned" => "إرجاع",
+                    _ => isSpecialistCorrective ? "رفع الإجراء التصحيحي" : "اعتماد"
+                };
+                string? comments = rejectionReason ?? dto.GmDecisionNotes ?? dto.RejectionNotes ?? dto.CorrectiveAction;
+
+                await ApprovalSecurityHelper.InsertApprovalHistoryAsync(
+                    conn,
+                    trans,
+                    "RawMaterial",
+                    id,
+                    null,
+                    stepName,
+                    action,
+                    actorCtx,
+                    role,
+                    nowIso,
+                    comments,
+                    previousStatus,
+                    finalStatus,
+                    docHash);
+
+                string sql = "UPDATE RawMaterialReports SET approval_status = @Status";
+
+                if (finalStatus == "Pending_QM" && previousStatus is "Pending_QS" or "Pending_Lab" or "Draft")
+                {
+                    sql += ", lab_responsible_name = COALESCE(@ApprovedBy, lab_responsible_name), lab_responsible_at = @Now";
+                }
+                else if (finalStatus == "Pending_GM" || finalStatus == "Pending_Micro_QM" || finalStatus == "Pending_Micro_GM")
+                {
+                    sql += ", qm_approved_by = @ApprovedBy, qm_approved_at = @Now";
+                }
+                else if (finalStatus == "Approved")
+                {
+                    sql += ", gm_approved_by = @ApprovedBy, gm_approved_at = @Now";
+                }
+                else if (finalStatus == "Closed")
+                {
+                    sql += ", gm_approved_by = COALESCE(@ApprovedBy, gm_approved_by), gm_approved_at = @Now, gm_decision = COALESCE(@GmDecision, 'Approved'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now";
+                    if (!string.IsNullOrEmpty(dto.GmDecisionNotes) || !string.IsNullOrEmpty(rejectionReason))
+                    {
+                        sql += ", gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
+                    }
+                }
+                else if (finalStatus == "Rejected_By_GM")
+                {
+                    sql += ", gm_decision = COALESCE(@GmDecision, 'Rejected'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now, gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
+                }
+                else if (finalStatus == "Rejected_Final")
+                {
+                    sql += ", gm_decision = COALESCE(@GmDecision, 'Rejected'), gm_decision_by = COALESCE(@GmDecisionBy, @ApprovedBy), gm_decision_at = @Now, gm_decision_notes = COALESCE(@GmDecisionNotes, @RejectionReason)";
+                    if (!string.IsNullOrEmpty(rejectionReason)) sql += ", rejection_reason = COALESCE(rejection_reason, @RejectionReason)";
+                    if (!string.IsNullOrEmpty(approvedBy)) sql += ", rejected_by = COALESCE(rejected_by, @ApprovedBy), rejected_at = COALESCE(rejected_at, @Now)";
+                }
+                else if (finalStatus == "Pending_GM_Decision")
+                {
+                    if (!string.IsNullOrEmpty(approvedBy))
+                        sql += ", qm_approved_by = COALESCE(@ApprovedBy, qm_approved_by), qm_approved_at = @Now";
+                }
+                else if (finalStatus == "Pending_QM_Decision")
+                {
+                    // رفع الإجراء التصحيحي لمراجعة مدير الجودة
+                }
+                else if (finalStatus == "Rejected" || finalStatus == "Corrective_In_Progress" || finalStatus == "Returned")
+                {
+                    if (!string.IsNullOrEmpty(rejectionReason)) sql += ", rejection_reason = @RejectionReason";
+                    bool isInitialRejection = isRejection && previousStatus != "Pending_QM_Decision" && previousStatus != "Pending_GM_Decision";
+                    if (!string.IsNullOrEmpty(approvedBy) && (isInitialRejection || finalStatus == "Returned"))
+                    {
+                        sql += ", rejected_by = @ApprovedBy, rejected_at = @Now";
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(dto.RejectionCategory)) sql += ", rejection_category = @RejectionCategory";
+                if (!string.IsNullOrEmpty(dto.SeverityLevel)) sql += ", severity_level = @SeverityLevel";
+                if (!string.IsNullOrEmpty(dto.RejectionNotes)) sql += ", rejection_notes = @RejectionNotes";
+                if (!string.IsNullOrEmpty(dto.AffectedProducts)) sql += ", affected_products = @AffectedProducts";
+                if (!string.IsNullOrEmpty(dto.ImmediateAction)) sql += ", immediate_action = @ImmediateAction";
+                if (!string.IsNullOrEmpty(dto.CorrectiveAction)) sql += ", corrective_action = @CorrectiveAction";
+                if (!string.IsNullOrEmpty(dto.CorrectiveOwner)) sql += ", corrective_owner = @CorrectiveOwner";
+                if (!string.IsNullOrEmpty(dto.CorrectiveDueDate)) sql += ", corrective_due_date = @CorrectiveDueDate";
+
+                if (!string.IsNullOrEmpty(dto.GmDecision) && finalStatus != "Closed" && finalStatus != "Rejected_By_GM" && finalStatus != "Rejected_Final")
+                {
+                    sql += ", gm_decision = @GmDecision, gm_decision_by = @GmDecisionBy, gm_decision_at = @Now, gm_decision_notes = @GmDecisionNotes";
+                }
+
+                if (rejectionCount.HasValue) sql += ", rejection_count = @RejectionCount";
+
+                sql += @" WHERE id = @Id
+                          AND COALESCE(NULLIF(LTRIM(RTRIM(approval_status)), ''), 'Draft') = @PreviousStatus";
+
+                int rowsAffected = await conn.ExecuteAsync(sql, new
+                {
+                    Status = finalStatus,
+                    PreviousStatus = previousStatus,
+                    ApprovedBy = approvedBy,
+                    RejectionReason = rejectionReason,
+                    RejectionCount = rejectionCount,
+                    dto.RejectionCategory,
+                    dto.SeverityLevel,
+                    dto.RejectionNotes,
+                    dto.AffectedProducts,
+                    dto.ImmediateAction,
+                    dto.CorrectiveAction,
+                    dto.CorrectiveOwner,
+                    dto.CorrectiveDueDate,
+                    dto.GmDecision,
+                    GmDecisionBy = gmDecisionBy,
+                    dto.GmDecisionNotes,
+                    Now = nowIso,
+                    Id = id
+                }, trans);
+
+                if (rowsAffected == 0)
+                {
+                    trans.Rollback();
+                    return Result<bool>.Fail("تغيرت حالة التقرير من قبل مستخدم آخر، يرجى تحديث الصفحة والمحاولة مرة أخرى.");
+                }
+
+                trans.Commit();
+
+                try
+                {
+                    await _audit.LogActionAsync(
+                        "RawMaterialApproval",
+                        id,
+                        action,
+                        userId > 0 ? userId : null,
+                        actorCtx.ActorName,
+                        JsonSerializer.Serialize(new { approval_status = previousStatus }),
+                        JsonSerializer.Serialize(new { approval_status = finalStatus, comments }));
+                }
+                catch { }
+
+                return Result<bool>.Ok(true, "تم تحديث حالة تقرير المواد الأولية وسجل الاعتماد بنجاح.");
             }
-
-            // تحديث تفاصيل الإجراء التصحيحي والرفض عند توفرها
-            if (!string.IsNullOrEmpty(dto.RejectionCategory)) sql += ", rejection_category = @RejectionCategory";
-            if (!string.IsNullOrEmpty(dto.SeverityLevel)) sql += ", severity_level = @SeverityLevel";
-            if (!string.IsNullOrEmpty(dto.RejectionNotes)) sql += ", rejection_notes = @RejectionNotes";
-            if (!string.IsNullOrEmpty(dto.AffectedProducts)) sql += ", affected_products = @AffectedProducts";
-            if (!string.IsNullOrEmpty(dto.ImmediateAction)) sql += ", immediate_action = @ImmediateAction";
-            if (!string.IsNullOrEmpty(dto.CorrectiveAction)) sql += ", corrective_action = @CorrectiveAction";
-            if (!string.IsNullOrEmpty(dto.CorrectiveOwner)) sql += ", corrective_owner = @CorrectiveOwner";
-            if (!string.IsNullOrEmpty(dto.CorrectiveDueDate)) sql += ", corrective_due_date = @CorrectiveDueDate";
-
-            if (!string.IsNullOrEmpty(dto.GmDecision) && status != "Closed" && status != "Rejected_By_GM" && status != "Rejected_Final")
+            catch (Exception ex)
             {
-                sql += ", gm_decision = @GmDecision, gm_decision_by = @GmDecisionBy, gm_decision_at = @Now, gm_decision_notes = @GmDecisionNotes";
+                trans.Rollback();
+                return Result<bool>.Fail($"حدث خطأ أثناء تحديث الحالة: {ex.Message}");
             }
-
-            if (dto.RejectionCount.HasValue) sql += ", rejection_count = @RejectionCount";
-
-            sql += " WHERE id = @Id";
-
-            await conn.ExecuteAsync(sql, new
-            {
-                Status = status,
-                ApprovedBy = approvedBy,
-                RejectionReason = rejectionReason,
-                RejectionCount = dto.RejectionCount,
-                RejectionCategory = dto.RejectionCategory,
-                SeverityLevel = dto.SeverityLevel,
-                RejectionNotes = dto.RejectionNotes,
-                AffectedProducts = dto.AffectedProducts,
-                ImmediateAction = dto.ImmediateAction,
-                CorrectiveAction = dto.CorrectiveAction,
-                CorrectiveOwner = dto.CorrectiveOwner,
-                CorrectiveDueDate = dto.CorrectiveDueDate,
-                GmDecision = dto.GmDecision,
-                GmDecisionBy = dto.GmDecisionBy,
-                GmDecisionNotes = dto.GmDecisionNotes,
-                Now = DateTime.UtcNow.ToString("o"),
-                Id = id
-            });
-
-            return Result<bool>.Ok(true, "تم تحديث حالة تقرير المواد الأولية وسجل الاعتماد بنجاح.");
         }
 
-        public async Task<Result<bool>> DeleteReportAsync(int id)
+        public async Task<Result<bool>> DeleteReportAsync(
+            int id,
+            int? effectiveBranchId = null,
+            int userId = 0,
+            string username = "",
+            string role = "")
         {
             using var conn = _db.CreateConnection();
             conn.Open();
             using var trans = conn.BeginTransaction();
             try
             {
+                var existing = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                    "SELECT id, branch_id, approval_status FROM RawMaterialReports WHERE id = @Id", new { Id = id }, trans);
+
+                if (existing == null)
+                    return Result<bool>.Fail("لم يتم العثور على التقرير.");
+
+                if (effectiveBranchId.HasValue)
+                {
+                    int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existing.branch_id);
+                    if (recBranch != effectiveBranchId.Value)
+                        return Result<bool>.Fail("غير مصرح لك بحذف تقرير تابع لمصنع آخر.");
+                }
+
+                string existingStatus = !string.IsNullOrWhiteSpace((string?)existing.approval_status)
+                    ? ((string)existing.approval_status).Trim()
+                    : "Draft";
+
+                if (!string.IsNullOrWhiteSpace(role) || userId > 0)
+                {
+                    var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
+                    if (!caps.IsAdmin && !caps.IsGeneralManager && !caps.IsQualityManager)
+                        return Result<bool>.Fail("غير مصرح لك بحذف تقارير المواد الأولية.");
+
+                    if (ApprovalSecurityHelper.IsTerminalStatus(existingStatus) && !caps.IsAdmin && !caps.IsGeneralManager)
+                        return Result<bool>.Fail("غير مصرح لك بحذف تقرير معتمد أو مغلق نهائياً.");
+                }
+
+                await conn.ExecuteAsync(
+                    "DELETE FROM report_approvals WHERE entity_type = 'RawMaterial' AND record_id = @Id",
+                    new { Id = id }, trans);
                 await conn.ExecuteAsync("DELETE FROM RawMaterialGeneralResults WHERE report_id = @Id", new { Id = id }, trans);
                 await conn.ExecuteAsync("DELETE FROM RawMaterialAnnexResults WHERE report_id = @Id", new { Id = id }, trans);
                 await conn.ExecuteAsync("DELETE FROM RawMaterialReports WHERE id = @Id", new { Id = id }, trans);
                 trans.Commit();
+
+                try
+                {
+                    await _audit.LogActionAsync(
+                        "RawMaterialReport",
+                        id,
+                        "Delete",
+                        userId > 0 ? userId : null,
+                        string.IsNullOrWhiteSpace(username) ? null : username,
+                        JsonSerializer.Serialize(new { approval_status = existingStatus }),
+                        null);
+                }
+                catch { }
+
                 return Result<bool>.Ok(true, "تم حذف التقرير بنجاح.");
             }
             catch (Exception ex)

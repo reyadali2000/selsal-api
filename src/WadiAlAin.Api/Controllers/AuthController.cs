@@ -90,18 +90,14 @@ namespace WadiAlAin.Api.Controllers
         [HttpPost("signature")]
         public async Task<ActionResult<Result<bool>>> SaveSignature([FromBody] UserSignatureDto sig)
         {
-            var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            int userId = 0;
-            if (!int.TryParse(userIdStr, out userId) || userId <= 0)
-            {
-                if (sig.UserId > 0)
-                    userId = sig.UserId;
-                else
-                    return Unauthorized(Result<bool>.Fail("غير مصرح."));
-            }
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<bool>.Fail("غير مصرح."));
 
             var targetUserId = (sig.UserId > 0) ? sig.UserId : userId;
-            var res = await _authService.SaveSignatureAsync(targetUserId, sig);
+            var res = await _authService.SaveSignatureAsync(userId, role, targetUserId, sig);
+            if (!res.Success)
+                return MapFailureResult(res);
             return Ok(res);
         }
 
@@ -109,15 +105,28 @@ namespace WadiAlAin.Api.Controllers
         [HttpDelete("signature")]
         public async Task<ActionResult<Result<bool>>> DeleteSignature([FromQuery] int? userId)
         {
-            var userIdStr = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            int currentUserId = 0;
-            int.TryParse(userIdStr, out currentUserId);
-
-            int targetUserId = (userId.HasValue && userId.Value > 0) ? userId.Value : currentUserId;
-            if (targetUserId <= 0)
+            var (currentUserId, _, role) = GetAuthenticatedUser();
+            if (currentUserId <= 0)
                 return Unauthorized(Result<bool>.Fail("غير مصرح."));
 
-            var res = await _authService.DeleteSignatureAsync(targetUserId);
+            int targetUserId = (userId.HasValue && userId.Value > 0) ? userId.Value : currentUserId;
+            var res = await _authService.DeleteSignatureAsync(currentUserId, role, targetUserId);
+            if (!res.Success)
+                return MapFailureResult(res);
+            return Ok(res);
+        }
+
+        [Authorize]
+        [HttpGet("signers")]
+        public async Task<ActionResult<Result<IEnumerable<dynamic>>>> GetSignerDirectory()
+        {
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<IEnumerable<dynamic>>.Fail("غير مصرح."));
+
+            var res = await _authService.GetSignerDirectoryAsync(userId, role);
+            if (!res.Success)
+                return MapFailureResult(res);
             return Ok(res);
         }
 
@@ -125,17 +134,28 @@ namespace WadiAlAin.Api.Controllers
         [HttpGet("users")]
         public async Task<ActionResult<Result<IEnumerable<dynamic>>>> GetAllUsers([FromQuery] int? branchId)
         {
-            var users = await _authService.GetAllUsersAsync(branchId);
-            return Ok(Result<IEnumerable<dynamic>>.Ok(users));
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<IEnumerable<dynamic>>.Fail("غير مصرح."));
+
+            int? effectiveBranchId = GetEffectiveBranchId(branchId);
+            var res = await _authService.GetAllUsersAsync(userId, role, effectiveBranchId);
+            if (!res.Success)
+                return MapFailureResult(res);
+            return Ok(res);
         }
 
         [Authorize]
         [HttpPost("users")]
         public async Task<ActionResult<Result<int>>> SaveUser([FromBody] JsonElement body)
         {
-            var res = await _authService.SaveUserAsync(body);
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<int>.Fail("غير مصرح."));
+
+            var res = await _authService.SaveUserAsync(userId, role, body);
             if (!res.Success)
-                return BadRequest(res);
+                return MapFailureResult(res);
             return Ok(res);
         }
 
@@ -143,13 +163,17 @@ namespace WadiAlAin.Api.Controllers
         [HttpPut("users/{id}/toggle-active")]
         public async Task<ActionResult<Result<bool>>> ToggleUserActive(int id, [FromBody] JsonElement body)
         {
-            var res = await _authService.ToggleUserActiveAsync(id, body);
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<bool>.Fail("غير مصرح."));
+
+            var res = await _authService.ToggleUserActiveAsync(userId, role, id, body);
             if (!res.Success)
-                return BadRequest(res);
+                return MapFailureResult(res);
             return Ok(res);
         }
 
-        [AllowAnonymous]
+        [Authorize]
         [HttpGet("roles")]
         public async Task<ActionResult<Result<IEnumerable<Role>>>> GetAllRoles()
         {
@@ -161,9 +185,13 @@ namespace WadiAlAin.Api.Controllers
         [HttpPost("roles")]
         public async Task<ActionResult<Result<bool>>> SaveRole([FromBody] JsonElement body)
         {
-            var res = await _authService.SaveRoleAsync(body);
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<bool>.Fail("غير مصرح."));
+
+            var res = await _authService.SaveRoleAsync(userId, role, body);
             if (!res.Success)
-                return BadRequest(res);
+                return MapFailureResult(res);
             return Ok(res);
         }
 
@@ -171,10 +199,47 @@ namespace WadiAlAin.Api.Controllers
         [HttpDelete("roles/{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteRole(int id)
         {
-            var res = await _authService.DeleteRoleAsync(id);
+            var (userId, _, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<bool>.Fail("غير مصرح."));
+
+            var res = await _authService.DeleteRoleAsync(userId, role, id);
             if (!res.Success)
-                return BadRequest(res);
+                return MapFailureResult(res);
             return Ok(res);
+        }
+
+        private (int userId, string username, string role) GetAuthenticatedUser()
+        {
+            int userId = int.TryParse(
+                User.FindFirst("id")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value,
+                out int uid) ? uid : 0;
+            string username = User.FindFirst(ClaimTypes.Name)?.Value ?? "Unknown";
+            string role = User.FindFirst(ClaimTypes.Role)?.Value ?? "Unknown";
+            return (userId, username, role);
+        }
+
+        private int? GetEffectiveBranchId(int? requestedBranchId)
+        {
+            var role = User.FindFirst(ClaimTypes.Role)?.Value ?? "";
+            bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+                               role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
+
+            var branchClaim = User.FindFirst("branch_id")?.Value;
+            if (!isSuperUser && int.TryParse(branchClaim, out int tokenBranchId) && tokenBranchId > 0)
+            {
+                return tokenBranchId;
+            }
+
+            return requestedBranchId;
+        }
+
+        private ActionResult<Result<T>> MapFailureResult<T>(Result<T> res)
+        {
+            string msg = res.Message ?? string.Empty;
+            if (msg.Contains("غير مصرح") || msg.Contains("لا يملك صلاحية"))
+                return StatusCode(403, res);
+            return BadRequest(res);
         }
     }
 }

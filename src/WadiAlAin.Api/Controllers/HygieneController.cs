@@ -34,10 +34,7 @@ namespace WadiAlAin.Api.Controllers
             int? effectiveBranchId = GetEffectiveBranchId(null);
             var res = await _hygieneService.GetReportDetailsAsync(id, effectiveBranchId);
             if (!res.Success)
-            {
-                if (res.Message.Contains("غير مصرح")) return StatusCode(403, res);
-                return NotFound(res);
-            }
+                return MapFailureResult(res, notFoundOnMissing: true);
 
             return Ok(res);
         }
@@ -45,7 +42,12 @@ namespace WadiAlAin.Api.Controllers
         [HttpDelete("reports/{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteReport(int id)
         {
-            var res = await _hygieneService.DeleteReportAsync(id);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _hygieneService.DeleteReportAsync(id, effectiveBranchId, userId, username, role);
+            if (!res.Success)
+                return MapFailureResult(res, notFoundOnMissing: true);
+
             return Ok(res);
         }
 
@@ -75,8 +77,12 @@ namespace WadiAlAin.Api.Controllers
         [HttpPost("reports")]
         public async Task<ActionResult<Result<int>>> SaveReport([FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _hygieneService.SaveReportAsync(body);
-            if (!res.Success) return StatusCode(500, res);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _hygieneService.SaveReportAsync(body, effectiveBranchId, userId, username, role);
+            if (!res.Success)
+                return MapFailureResult(res);
+
             return Ok(res);
         }
 
@@ -91,8 +97,23 @@ namespace WadiAlAin.Api.Controllers
         [HttpPut("reports/{id}/status")]
         public async Task<ActionResult<Result<bool>>> UpdateReportStatus(int id, [FromBody] UpdateStatusRequest dto)
         {
-            var res = await _hygieneService.UpdateReportStatusAsync(id, dto);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _hygieneService.UpdateReportStatusAsync(id, dto, effectiveBranchId, userId, username, role);
+            if (!res.Success)
+                return MapFailureResult(res, notFoundOnMissing: true);
+
             return Ok(res);
+        }
+
+        private (int userId, string username, string role) GetAuthenticatedUser()
+        {
+            int userId = int.TryParse(
+                User.FindFirst("id")?.Value ?? User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value,
+                out int uid) ? uid : 0;
+            string username = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
+            string role = User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? "Unknown";
+            return (userId, username, role);
         }
 
         private int? GetEffectiveBranchId(int? requestedBranchId)
@@ -108,6 +129,18 @@ namespace WadiAlAin.Api.Controllers
             }
 
             return requestedBranchId;
+        }
+
+        private ActionResult<Result<T>> MapFailureResult<T>(Result<T> res, bool notFoundOnMissing = false)
+        {
+            string msg = res.Message ?? string.Empty;
+            if (msg.Contains("غير مصرح") || msg.Contains("لا يملك صلاحية"))
+                return StatusCode(403, res);
+            if (msg.Contains("تغيرت حالة") || msg.Contains("في حالة نهائية مغلقة") || msg.Contains("انتقال الحالة"))
+                return StatusCode(409, res);
+            if (notFoundOnMissing && msg.Contains("لم يتم العثور"))
+                return NotFound(res);
+            return BadRequest(res);
         }
     }
 }

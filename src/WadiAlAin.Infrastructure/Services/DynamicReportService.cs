@@ -3,6 +3,7 @@ using WadiAlAin.Application.Common.Interfaces;
 using WadiAlAin.Application.Common.Models;
 using WadiAlAin.Application.Interfaces;
 using WadiAlAin.Application.Common.Helpers;
+using System.Data;
 using System.Text.Json;
 
 namespace WadiAlAin.Infrastructure.Services
@@ -10,10 +11,12 @@ namespace WadiAlAin.Infrastructure.Services
     public class DynamicReportService : IDynamicReportService
     {
         private readonly IDbConnectionFactory _db;
+        private readonly IAuditService _audit;
 
-        public DynamicReportService(IDbConnectionFactory db)
+        public DynamicReportService(IDbConnectionFactory db, IAuditService audit)
         {
             _db = db;
+            _audit = audit;
         }
 
         public async Task<IEnumerable<dynamic>> GetCategoriesAsync()
@@ -170,12 +173,12 @@ namespace WadiAlAin.Infrastructure.Services
                 WHERE v.record_id = @RecordId", new { RecordId = id });
 
             var approvals = await conn.QueryAsync<dynamic>(
-                "SELECT * FROM report_approvals WHERE record_id = @RecordId ORDER BY id", new { RecordId = id });
+                "SELECT * FROM report_approvals WHERE entity_type = 'DynamicReport' AND record_id = @RecordId ORDER BY id", new { RecordId = id });
 
             return Result<dynamic>.Ok(new { Record = record, Values = values, Approvals = approvals });
         }
 
-        public async Task<Result<int>> SaveRecordAsync(int userId, string username, string role, JsonElement body)
+        public async Task<Result<int>> SaveRecordAsync(int userId, string username, string role, JsonElement body, int? effectiveBranchId = null)
         {
             using var conn = _db.CreateConnection();
             conn.Open();
@@ -184,6 +187,7 @@ namespace WadiAlAin.Infrastructure.Services
             try
             {
                 int recordId = body.GetInt("id", null, 0);
+                bool requestedByExplicitId = recordId > 0;
                 int reportId = body.GetInt("report_id", "reportId", 0);
                 int? branchId = body.GetIntOrNull("branch_id", "branchId");
                 string? branchName = body.GetStringOrNull("branch_name", "branchName");
@@ -199,20 +203,31 @@ namespace WadiAlAin.Infrastructure.Services
                 string status = body.GetString("status", null, null, "Draft");
                 string approvalStatus = body.GetString("approval_status", "approvalStatus", null, status);
 
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role, effectiveBranchId);
+                if (!secCtx.IsActive)
+                    return Result<int>.Fail("غير مصرح: حساب المستخدم موقوف أو غير نشط.");
+
+                var caps = secCtx.Capabilities;
+                int? resolvedBranchRestriction = secCtx.GetEffectiveBranchId(effectiveBranchId);
+                if (resolvedBranchRestriction.HasValue)
+                    branchId = resolvedBranchRestriction.Value;
+
                 var creatorUser = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT full_name FROM Users WHERE id = @UserId", new { UserId = userId }, trans);
-                string creatorName = (string?)creatorUser?.full_name 
-                    ?? body.GetStringOrNull("created_by", "createdBy") 
+                    "SELECT full_name, job_title FROM Users WHERE id = @UserId", new { UserId = userId }, trans);
+                string creatorName = (string?)creatorUser?.full_name
+                    ?? body.GetStringOrNull("created_by", "createdBy")
                     ?? username;
+                string creatorPosition = (string?)creatorUser?.job_title ?? role;
 
                 var report = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT id, current_version_id, doc_number, code FROM dr_reports WHERE id = @ReportId AND is_active = 1",
+                    "SELECT id, category_id, current_version_id, doc_number, code, approval_type FROM dr_reports WHERE id = @ReportId AND is_active = 1",
                     new { ReportId = reportId }, trans);
 
                 if (report == null)
                     return Result<int>.Fail("لم يتم العثور على النموذج الديناميكي أو غير نشط.");
 
                 reportVersionId ??= (int?)report.current_version_id;
+                string approvalType = ((string?)report.approval_type ?? "two_level").Trim().ToLowerInvariant();
 
                 // استخراج السنة من تاريخ إنشاء السجل لتسلسل سنوي مستقل
                 string yearStr = DateTime.UtcNow.Year.ToString();
@@ -222,7 +237,7 @@ namespace WadiAlAin.Infrastructure.Services
                 }
 
                 // تحديد البادئة الرسمية لكود التقرير (doc_number أو code أو كود افتراضي)
-                string repCodeOrDoc = (string?)report.code;
+                string? repCodeOrDoc = (string?)report.code;
                 if (string.IsNullOrWhiteSpace(repCodeOrDoc))
                 {
                     repCodeOrDoc = (string?)report.doc_number;
@@ -252,8 +267,76 @@ namespace WadiAlAin.Infrastructure.Services
                     }
                 }
 
+                string? reportCategoryStr = Convert.ToString((object?)report.category_id);
+                bool canFillTemplate = caps.CanFillDynamicReport(reportId, reportCategoryStr);
+                bool canEditExisting = existsInDb && (secCtx.HasPermission("edit_reports") || caps.CanCorrectiveSubmit);
+                if (!canFillTemplate && !canEditExisting)
+                    return Result<int>.Fail("غير مصرح: لا يملك صلاحية تعبئة أو تعديل هذا النموذج الديناميكي.");
+
+                string existingStatus = "Draft";
+                bool isResubmission = false;
                 if (existsInDb)
                 {
+                    var existingRow = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                        "SELECT id, branch_id, status, approval_status, client_uuid FROM dr_records WHERE id = @recordId",
+                        new { recordId }, trans);
+
+                    if (existingRow == null)
+                        return Result<int>.Fail("لم يتم العثور على السجل.");
+
+                    if (resolvedBranchRestriction.HasValue)
+                    {
+                        int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existingRow.branch_id);
+                        if (recBranch != resolvedBranchRestriction.Value)
+                            return Result<int>.Fail("غير مصرح لك بتعديل سجل تابع لمصنع آخر.");
+                    }
+
+                    existingStatus = (string?)existingRow.approval_status ?? (string?)existingRow.status ?? "Draft";
+                    string? existingUuid = (string?)existingRow.client_uuid;
+
+                    bool isEditable = existingStatus is "Draft" or "Rejected" or "Returned" or "Corrective_In_Progress";
+                    if (!isEditable && !caps.IsAdmin)
+                    {
+                        if (!requestedByExplicitId && !string.IsNullOrWhiteSpace(clientUuid) &&
+                            string.Equals(clientUuid, existingUuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            trans.Commit();
+                            return Result<int>.Ok(recordId, "السجل محفوظ مسبقاً.");
+                        }
+                        return Result<int>.Fail($"لا يمكن تعديل بيانات التقرير في حالته الحالية ({existingStatus}).");
+                    }
+                }
+
+                if (!caps.IsAdmin)
+                {
+                    if (!string.Equals(approvalStatus, "Draft", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (existsInDb && existingStatus == "Corrective_In_Progress" &&
+                            (approvalStatus == "Corrective_In_Progress" || approvalStatus == "Pending_QM_Decision"))
+                        {
+                            status = approvalStatus;
+                        }
+                        else
+                        {
+                            approvalStatus = approvalType == "none"
+                                ? "Approved"
+                                : (approvalType is "three_level" or "three_level_qm" ? "Pending_QS" : "Pending_QM");
+                            status = approvalStatus;
+                        }
+                    }
+                    else
+                    {
+                        approvalStatus = "Draft";
+                        status = "Draft";
+                    }
+                }
+
+                string nowIso = DateTime.UtcNow.ToString("o");
+                if (existsInDb)
+                {
+                    isResubmission = (existingStatus is "Rejected" or "Returned") &&
+                                     (approvalStatus is "Pending_QS" or "Pending_QM" or "Approved");
+
                     await conn.ExecuteAsync(@"
                         UPDATE dr_records SET
                             report_id = @reportId,
@@ -269,12 +352,57 @@ namespace WadiAlAin.Infrastructure.Services
                             is_compliant = @isCompliant,
                             status = @status,
                             approval_status = @approvalStatus,
+                            qs_approved_by = CASE WHEN @isResubmission = 1 THEN NULL ELSE qs_approved_by END,
+                            qs_approved_at = CASE WHEN @isResubmission = 1 THEN NULL ELSE qs_approved_at END,
+                            qm_approved_by = CASE WHEN @isResubmission = 1 THEN NULL ELSE qm_approved_by END,
+                            qm_approved_at = CASE WHEN @isResubmission = 1 THEN NULL ELSE qm_approved_at END,
+                            gm_approved_by = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_approved_by END,
+                            gm_approved_at = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_approved_at END,
+                            rejection_reason = CASE WHEN @isResubmission = 1 THEN NULL ELSE rejection_reason END,
+                            rejected_by = CASE WHEN @isResubmission = 1 THEN NULL ELSE rejected_by END,
+                            rejected_at = CASE WHEN @isResubmission = 1 THEN NULL ELSE rejected_at END,
+                            rejection_category = CASE WHEN @isResubmission = 1 THEN NULL ELSE rejection_category END,
+                            severity_level = CASE WHEN @isResubmission = 1 THEN NULL ELSE severity_level END,
+                            rejection_notes = CASE WHEN @isResubmission = 1 THEN NULL ELSE rejection_notes END,
+                            affected_products = CASE WHEN @isResubmission = 1 THEN NULL ELSE affected_products END,
+                            immediate_action = CASE WHEN @isResubmission = 1 THEN NULL ELSE immediate_action END,
+                            corrective_action = CASE WHEN @isResubmission = 1 THEN NULL ELSE corrective_action END,
+                            corrective_owner = CASE WHEN @isResubmission = 1 THEN NULL ELSE corrective_owner END,
+                            corrective_due_date = CASE WHEN @isResubmission = 1 THEN NULL ELSE corrective_due_date END,
+                            gm_decision = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_decision END,
+                            gm_decision_by = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_decision_by END,
+                            gm_decision_at = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_decision_at END,
+                            gm_decision_notes = CASE WHEN @isResubmission = 1 THEN NULL ELSE gm_decision_notes END,
                             created_by = CASE WHEN created_by = @username OR created_by IS NULL THEN @creatorName ELSE created_by END,
                             updated_at = @now
                         WHERE id = @recordId",
-                        new { recordId, reportId, branchId, branchName, shiftId, shiftName, reportVersionId, dataJson, title, notes, clientUuid, isCompliant, status, approvalStatus, username, creatorName, now = DateTime.UtcNow.ToString("o") }, trans);
+                        new { recordId, reportId, branchId, branchName, shiftId, shiftName, reportVersionId, dataJson, title, notes, clientUuid, isCompliant, status, approvalStatus, isResubmission = isResubmission ? 1 : 0, username, creatorName, now = nowIso }, trans);
 
                     await conn.ExecuteAsync("DELETE FROM dr_values WHERE record_id = @recordId", new { recordId }, trans);
+
+                    if (isResubmission)
+                    {
+                        await ApprovalSecurityHelper.InsertApprovalHistoryAsync(
+                            conn,
+                            trans,
+                            "DynamicReport",
+                            recordId,
+                            null,
+                            "إعادة إرسال بعد التعديل",
+                            "Resubmitted",
+                            new ActorSignatureContext
+                            {
+                                UserId = userId,
+                                ActorName = creatorName,
+                                ActorPosition = creatorPosition
+                            },
+                            role,
+                            nowIso,
+                            "تم تعديل التقرير وإعادة إرساله للاعتماد",
+                            existingStatus,
+                            approvalStatus,
+                            ApprovalSecurityHelper.ComputeSha256Hex(dataJson ?? string.Empty));
+                    }
                 }
                 else
                 {
@@ -327,6 +455,21 @@ namespace WadiAlAin.Infrastructure.Services
                 }
 
                 trans.Commit();
+
+                try
+                {
+                    string auditAction = isResubmission ? "ResubmitRecord" : (existsInDb ? "UpdateRecord" : "CreateRecord");
+                    await _audit.LogActionAsync(
+                        "DynamicReportRecord",
+                        recordId,
+                        auditAction,
+                        userId,
+                        creatorName,
+                        existsInDb ? JsonSerializer.Serialize(new { approval_status = existingStatus }) : null,
+                        JsonSerializer.Serialize(new { report_id = reportId, status, approval_status = approvalStatus }));
+                }
+                catch { }
+
                 return Result<int>.Ok(recordId, "تم حفظ السجل بنجاح.");
             }
             catch (Exception ex)
@@ -355,7 +498,9 @@ namespace WadiAlAin.Infrastructure.Services
         public async Task<IEnumerable<dynamic>> GetRecordApprovalsAsync(int recordId)
         {
             using var conn = _db.CreateConnection();
-            return await conn.QueryAsync<dynamic>("SELECT * FROM report_approvals WHERE record_id = @RecordId ORDER BY id", new { RecordId = recordId });
+            return await conn.QueryAsync<dynamic>(
+                "SELECT * FROM report_approvals WHERE entity_type = 'DynamicReport' AND record_id = @RecordId ORDER BY id",
+                new { RecordId = recordId });
         }
 
         public async Task<IEnumerable<dynamic>> GetPendingRecordsForRoleAsync(string roleStatus, int? branchId)
@@ -373,7 +518,7 @@ namespace WadiAlAin.Infrastructure.Services
             if (branchId.HasValue && branchId.Value > 0)
             {
                 if (branchId.Value == 1)
-                    sql += " AND (r.branch_id = 1 OR r.branch_id IS NULL)";
+                    sql += " AND (r.branch_id = 1 OR r.branch_id IS NULL OR r.branch_id = 0)";
                 else
                     sql += " AND r.branch_id = @BranchId";
             }
@@ -401,7 +546,7 @@ namespace WadiAlAin.Infrastructure.Services
             if (branchId.HasValue && branchId.Value > 0)
             {
                 if (branchId.Value == 1)
-                    sql += " AND (r.branch_id = 1 OR r.branch_id IS NULL)";
+                    sql += " AND (r.branch_id = 1 OR r.branch_id IS NULL OR r.branch_id = 0)";
                 else
                     sql += " AND r.branch_id = @BranchId";
             }
@@ -410,7 +555,7 @@ namespace WadiAlAin.Infrastructure.Services
             return await conn.QueryAsync<dynamic>(sql, new { BranchId = branchId });
         }
 
-        public async Task<Result<bool>> AddApprovalDecisionAsync(int id, int userId, string username, string role, JsonElement body)
+        public async Task<Result<bool>> AddApprovalDecisionAsync(int id, int userId, string username, string role, JsonElement body, int? effectiveBranchId = null)
         {
             using var conn = _db.CreateConnection();
             conn.Open();
@@ -419,7 +564,9 @@ namespace WadiAlAin.Infrastructure.Services
             try
             {
                 var record = await conn.QuerySingleOrDefaultAsync<dynamic>(@"
-                    SELECT r.id, r.report_id, r.status, r.approval_status, r.report_version_id,
+                    SELECT r.id, r.report_id, r.branch_id, r.status, r.approval_status,
+                           COALESCE(NULLIF(LTRIM(RTRIM(r.approval_status)), ''), NULLIF(LTRIM(RTRIM(r.status)), ''), 'Draft') AS effective_status,
+                           r.report_version_id, r.rejection_count, r.data_json,
                            rep.workflow_id, rep.approval_type
                     FROM dr_records r
                     INNER JOIN dr_reports rep ON r.report_id = rep.id
@@ -427,6 +574,13 @@ namespace WadiAlAin.Infrastructure.Services
 
                 if (record == null)
                     return Result<bool>.Fail("لم يتم العثور على السجل.");
+
+                if (effectiveBranchId.HasValue)
+                {
+                    int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)record.branch_id);
+                    if (recBranch != effectiveBranchId.Value)
+                        return Result<bool>.Fail("غير مصرح لك باعتماد أو رفض تقارير تابعة لمصنع آخر.");
+                }
 
                 string rawAction = body.TryGetProperty("action", out var ac) ? (ac.GetString() ?? "Approved") : "Approved";
                 string action = rawAction.ToLowerInvariant() switch
@@ -440,68 +594,38 @@ namespace WadiAlAin.Infrastructure.Services
                 string? signatureType = body.TryGetProperty("signature_type", out var st) ? st.GetString() : null;
 
                 var workflowId = (int?)record.workflow_id;
-                var currentStatus = (string?)record.status ?? "Draft";
-
-                string stepName = action.ToLowerInvariant() switch
-                {
-                    "approve" or "approved" => "اعتماد",
-                    "reject" or "rejected" => "رفض",
-                    "return" or "returned" => "إرجاع",
-                    _ => "اعتماد"
-                };
-
                 string approvalType = ((string?)record.approval_type)?.Trim().ToLowerInvariant() ?? "two_level";
                 bool isSingleLevel = approvalType == "single_level" || approvalType == "three_level_qm" || approvalType == "none";
 
                 string requestedAppStatus = body.TryGetProperty("approval_status", out var reqSt) ? (reqSt.GetString() ?? "") : "";
-                string currentAppStatus = (string?)record.approval_status ?? currentStatus;
+                string currentAppStatus = (string?)record.effective_status ?? "Draft";
 
-                // Determine the current step order based on the approval status
-                // so that role validation targets the correct step in multi-level workflows.
-                int currentStepOrder = currentAppStatus switch
+                string? expectedStatus = body.GetStringOrNull("expected_current_status", "expectedCurrentStatus");
+                if (!string.IsNullOrWhiteSpace(expectedStatus) &&
+                    !string.Equals(expectedStatus.Trim(), currentAppStatus, StringComparison.OrdinalIgnoreCase))
                 {
-                    "Pending_QM"          => 2,
-                    "Pending_QM_Decision" => 2,
-                    "Pending_GM"          => 3,
-                    "Pending_GM_Decision" => 4,
-                    _                     => 1  // Draft, Pending_QS, Corrective_In_Progress, Rejected, or any unknown state
-                };
-
-                bool isSpecialistSubmittingCorrective =
-                    (currentAppStatus == "Rejected" || currentAppStatus == "Corrective_In_Progress" || currentAppStatus == "Rejected_By_GM" || currentAppStatus == "Rejected_Final")
-                    && (requestedAppStatus == "Pending_QM_Decision" || requestedAppStatus == "Pending_GM_Decision" || requestedAppStatus == "Corrective_In_Progress")
-                    && action != "Rejected";
-
-                if (workflowId.HasValue && !isSpecialistSubmittingCorrective)
-                {
-                    // Fetch the step matching the CURRENT approval stage, not always step 1.
-                    var step = await conn.QuerySingleOrDefaultAsync<dynamic>(@"
-                        SELECT TOP 1 s.id, s.step_name, s.required_role, s.step_order
-                        FROM report_workflow_steps s
-                        WHERE s.workflow_id = @WorkflowId
-                          AND s.step_order = @StepOrder
-                        ORDER BY s.step_order",
-                        new { WorkflowId = workflowId.Value, StepOrder = currentStepOrder }, trans);
-
-                    // Fallback: if no exact step found for this order, skip role validation
-                    // (avoids blocking Admin/GeneralManager on non-standard workflows).
-                    if (step != null && !string.IsNullOrEmpty((string?)step.required_role))
-                    {
-                        var requiredRole = (string)step.required_role;
-                        bool roleMatches =
-                            string.Equals(role, requiredRole, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(role.Replace("_", ""), requiredRole.Replace("_", ""), StringComparison.OrdinalIgnoreCase) ||
-                            role == "Admin" || role == "GeneralManager";
-
-                        if (!roleMatches)
-                            return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية الاعتماد في هذه الخطوة ({requiredRole}).");
-                    }
+                    return Result<bool>.Fail($"تغيرت حالة التقرير من ({expectedStatus.Trim()}) إلى ({currentAppStatus}) من قبل مستخدم آخر، يرجى تحديث الصفحة.");
                 }
+
+                if (ApprovalSecurityHelper.IsTerminalStatus(currentAppStatus))
+                    return Result<bool>.Fail($"لا يمكن تنفيذ أي إجراء لأن التقرير في حالة نهائية مغلقة ({currentAppStatus}).");
+
                 string previousStatus = currentAppStatus;
                 string newStatus;
 
-                if (action == "Rejected" || requestedAppStatus == "Rejected_By_GM" || requestedAppStatus == "Rejected_Final" || requestedAppStatus == "Rejected")
+                string? gmDecisionInput = body.GetStringOrNull("gm_decision", "gmDecision");
+                string? rejectionReasonInput = body.GetStringOrNull("rejection_reason", "rejectionReason");
+                string? gmDecisionNotesInput = body.GetStringOrNull("gm_decision_notes", "gmDecisionNotes");
+
+                bool isCorrectiveRejection =
+                    action != "Rejected" &&
+                    currentAppStatus is "Pending_QS" or "Pending_QM" or "Pending_GM" or "Pending_QM_Decision" or "Pending_GM_Decision" &&
+                    (requestedAppStatus is "Rejected" or "Corrective_In_Progress" or "Rejected_By_GM" or "Rejected_Final" ||
+                     (requestedAppStatus == "Pending_GM_Decision" && string.Equals(gmDecisionInput, "Rejected", StringComparison.OrdinalIgnoreCase)));
+
+                if (action == "Rejected" || isCorrectiveRejection || requestedAppStatus is "Rejected_By_GM" or "Rejected_Final" or "Rejected")
                 {
+                    action = "Rejected";
                     if (requestedAppStatus == "Corrective_In_Progress")
                     {
                         newStatus = "Corrective_In_Progress";
@@ -513,6 +637,10 @@ namespace WadiAlAin.Infrastructure.Services
                     else if (currentAppStatus == "Pending_GM_Decision" || requestedAppStatus == "Rejected_By_GM")
                     {
                         newStatus = "Rejected_By_GM";
+                    }
+                    else if (requestedAppStatus == "Pending_GM_Decision" && string.Equals(gmDecisionInput, "Rejected", StringComparison.OrdinalIgnoreCase))
+                    {
+                        newStatus = "Pending_GM_Decision";
                     }
                     else if (isSingleLevel && currentAppStatus == "Pending_QM_Decision")
                     {
@@ -563,37 +691,93 @@ namespace WadiAlAin.Infrastructure.Services
                     }
                 }
 
-                var actor = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT full_name, job_title FROM Users WHERE id = @UserId", new { UserId = userId }, trans);
+                if (action == "Rejected" &&
+                    string.IsNullOrWhiteSpace(rejectionReasonInput) &&
+                    string.IsNullOrWhiteSpace(comments) &&
+                    string.IsNullOrWhiteSpace(gmDecisionNotesInput))
+                {
+                    return Result<bool>.Fail("يرجى كتابة سبب الرفض أو الملاحظات قبل المتابعة.");
+                }
 
-                string actorName = actor?.full_name ?? username;
-                string actorPosition = actor?.job_title ?? role;
+                if (!ApprovalSecurityHelper.IsValidTransition(currentAppStatus, newStatus, isSingleLevel))
+                    return Result<bool>.Fail($"انتقال الحالة من ({currentAppStatus}) إلى ({newStatus}) غير مسموح به.");
 
-                var stepId = workflowId.HasValue
-                    ? await conn.QuerySingleOrDefaultAsync<int?>(
-                        "SELECT TOP 1 s.id FROM report_workflow_steps s WHERE s.workflow_id = @W AND s.step_order = @StepOrder ORDER BY s.step_order",
-                        new { W = workflowId.Value, StepOrder = currentStepOrder }, trans)
-                    : null;
+                bool isSpecialistSubmittingCorrective =
+                    (currentAppStatus is "Rejected" or "Corrective_In_Progress")
+                    && (newStatus is "Pending_QM_Decision" or "Pending_GM_Decision" or "Corrective_In_Progress")
+                    && action != "Rejected";
 
-                await conn.ExecuteAsync(@"
-                    INSERT INTO report_approvals (
-                        record_id, step_id, step_name, action,
-                        acted_by, acted_by_user_id, action_by_position,
-                        actor_id, actor_name, role,
-                        acted_at, comments, previous_status, new_status,
-                        signature_hash, signature_type)
-                    VALUES (
-                        @recordId, @stepId, @stepName, @action,
-                        @actorName, @userId, @actorPosition,
-                        @userId, @actorName, @role,
-                        @actedAt, @comments, @previousStatus, @newStatus,
-                        @signatureHash, @signatureType)",
-                    new { recordId = id, stepId, stepName, action, actorName, userId, actorPosition, role, actedAt = DateTime.UtcNow.ToString("o"), comments, previousStatus, newStatus, signatureHash, signatureType }, trans);
+                var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
+                if (!ApprovalSecurityHelper.CanActOnStage(caps, currentAppStatus, action, isSpecialistSubmittingCorrective))
+                    return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية تنفيذ هذا الإجراء في المرحلة الحالية ({currentAppStatus}).");
+
+                int currentStepOrder = ApprovalSecurityHelper.GetStepOrderForStatus(currentAppStatus, approvalType);
+                int? stepId = null;
+
+                if (workflowId.HasValue && !isSpecialistSubmittingCorrective &&
+                    currentAppStatus is "Pending_QS" or "Pending_QM" or "Pending_GM" or "Pending_QM_Decision" or "Pending_GM_Decision")
+                {
+                    var step = await conn.QuerySingleOrDefaultAsync<dynamic>(@"
+                        SELECT TOP 1 s.id, s.step_name, s.required_role, s.step_order
+                        FROM report_workflow_steps s
+                        WHERE s.workflow_id = @WorkflowId
+                          AND s.step_order = @StepOrder
+                        ORDER BY s.step_order",
+                        new { WorkflowId = workflowId.Value, StepOrder = currentStepOrder }, trans);
+
+                    if (step != null)
+                    {
+                        stepId = (int?)step.id;
+                        if (!string.IsNullOrEmpty((string?)step.required_role))
+                        {
+                            var requiredRole = (string)step.required_role;
+                            if (!ApprovalSecurityHelper.MatchesWorkflowStepRole(caps, requiredRole))
+                                return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية الاعتماد في هذه الخطوة ({requiredRole}).");
+                        }
+                    }
+                }
+
+                string stepName = action switch
+                {
+                    "Approved" => isSpecialistSubmittingCorrective ? "رفع الإجراء التصحيحي" : "اعتماد",
+                    "Rejected" => "رفض",
+                    "Returned" => "إرجاع",
+                    _ => "اعتماد"
+                };
+
+                var actorCtx = await ApprovalSecurityHelper.ResolveActorAndSignatureAsync(
+                    conn, trans, userId, username, role, signatureHash, signatureType);
+                string actorName = actorCtx.ActorName;
+                string actorPosition = actorCtx.ActorPosition;
+
+                string? recordDataJson = (string?)record.data_json;
+                if (string.IsNullOrWhiteSpace(recordDataJson))
+                {
+                    var vals = await conn.QueryAsync<dynamic>(
+                        "SELECT field_id, COALESCE(string_value, value) AS val FROM dr_values WHERE record_id = @RecordId ORDER BY field_id",
+                        new { RecordId = id }, trans);
+                    recordDataJson = JsonSerializer.Serialize(vals);
+                }
+                string documentHash = ApprovalSecurityHelper.ComputeSha256Hex(recordDataJson ?? string.Empty);
 
                 string nowIso = DateTime.UtcNow.ToString("o");
 
-                // Always resolve names from the Users table (actorName/actorPosition)
-                // to guarantee the real person's name is stored, not a role label.
+                await ApprovalSecurityHelper.InsertApprovalHistoryAsync(
+                    conn,
+                    trans,
+                    "DynamicReport",
+                    id,
+                    stepId,
+                    stepName,
+                    action,
+                    actorCtx,
+                    role,
+                    nowIso,
+                    comments,
+                    previousStatus,
+                    newStatus,
+                    documentHash);
+
                 bool isQsApprove = currentAppStatus == "Pending_QS" && action == "Approved" && newStatus != "Rejected" && newStatus != "Returned";
                 string? qsApprovedBy = isQsApprove ? $"{actorName} ({actorPosition})" : null;
                 string? qsApprovedAt = isQsApprove ? nowIso : null;
@@ -618,32 +802,55 @@ namespace WadiAlAin.Infrastructure.Services
                 string? affectedProducts = body.GetStringOrNull("affected_products", "affectedProducts");
                 string? immediateAction = body.GetStringOrNull("immediate_action", "immediateAction");
 
-                string? rejectionReason = body.GetStringOrNull("rejection_reason", "rejectionReason")
-                    ?? (action == "Rejected" ? comments : null);
+                string? rejectionReason = rejectionReasonInput ?? (action == "Rejected" ? comments : null);
 
+                // أولوية الحساب في الخادم لبيانات الرافض والقرار النهائي وعداد الرفض
                 bool isInitialRejection = action == "Rejected" && currentAppStatus != "Pending_QM_Decision" && currentAppStatus != "Pending_GM_Decision";
-                string? rejectedBy = body.GetStringOrNull("rejected_by", "rejectedBy")
-                    ?? (isInitialRejection ? $"{actorName} ({actorPosition})" : null);
-                string? rejectedAt = body.GetStringOrNull("rejected_at", "rejectedAt")
-                    ?? (isInitialRejection ? nowIso : null);
+                string? rejectedBy = isInitialRejection
+                    ? $"{actorName} ({actorPosition})"
+                    : body.GetStringOrNull("rejected_by", "rejectedBy");
+                string? rejectedAt = isInitialRejection
+                    ? nowIso
+                    : body.GetStringOrNull("rejected_at", "rejectedAt");
 
                 bool isFinalDecisionStage = currentAppStatus == "Pending_GM_Decision"
-                    || (isSingleLevel && currentAppStatus == "Pending_QM_Decision")
+                    || (currentAppStatus == "Pending_QM_Decision" && (isSingleLevel || action == "Rejected"))
                     || newStatus == "Closed"
                     || newStatus == "Rejected_By_GM"
                     || newStatus == "Rejected_Final";
 
-                string? gmDecision = body.GetStringOrNull("gm_decision", "gmDecision")
-                    ?? (isFinalDecisionStage ? (newStatus == "Rejected_By_GM" || newStatus == "Rejected_Final" ? "Rejected" : "Approved") : null);
-                string? gmDecisionBy = body.GetStringOrNull("gm_decision_by", "gmDecisionBy")
-                    ?? (isFinalDecisionStage ? $"{actorName} ({actorPosition})" : null);
-                string? gmDecisionAt = body.GetStringOrNull("gm_decision_at", "gmDecisionAt")
-                    ?? (isFinalDecisionStage ? nowIso : null);
-                string? gmDecisionNotes = body.GetStringOrNull("gm_decision_notes", "gmDecisionNotes")
-                    ?? (isFinalDecisionStage ? comments : null);
-                int? rejectionCount = body.GetIntOrNull("rejection_count", "rejectionCount");
+                bool isFinalRejected = newStatus is "Rejected_By_GM" or "Rejected_Final" || (newStatus == "Pending_GM_Decision" && action == "Rejected");
+                string? gmDecision = isFinalDecisionStage
+                    ? (isFinalRejected ? "Rejected" : "Approved")
+                    : gmDecisionInput;
+                string? gmDecisionBy = isFinalDecisionStage
+                    ? $"{actorName} ({actorPosition})"
+                    : body.GetStringOrNull("gm_decision_by", "gmDecisionBy");
+                string? gmDecisionAt = isFinalDecisionStage
+                    ? nowIso
+                    : body.GetStringOrNull("gm_decision_at", "gmDecisionAt");
+                string? gmDecisionNotes = isFinalDecisionStage
+                    ? (gmDecisionNotesInput ?? comments)
+                    : gmDecisionNotesInput;
 
-                await conn.ExecuteAsync(@"
+                int dbRejectionCount = (int?)record.rejection_count ?? 0;
+                int? rejectionCount = null;
+                if (action == "Rejected")
+                {
+                    if (newStatus is "Pending_GM_Decision" or "Rejected_By_GM" or "Rejected_Final")
+                    {
+                        if (currentAppStatus == "Pending_GM_Decision")
+                            rejectionCount = dbRejectionCount < 2 ? 2 : dbRejectionCount;
+                        else
+                            rejectionCount = dbRejectionCount < 1 ? 2 : dbRejectionCount + 1;
+                    }
+                    else
+                    {
+                        rejectionCount = dbRejectionCount + 1;
+                    }
+                }
+
+                int rowsAffected = await conn.ExecuteAsync(@"
                     UPDATE dr_records SET
                         status = @newStatus,
                         approval_status = @newStatus,
@@ -670,9 +877,12 @@ namespace WadiAlAin.Infrastructure.Services
                         gm_approved_by = COALESCE(@gmApprovedBy, gm_approved_by),
                         gm_approved_at = COALESCE(@gmApprovedAt, gm_approved_at),
                         updated_at = @actedAt
-                    WHERE id = @Id",
-                    new {
+                    WHERE id = @Id
+                      AND COALESCE(NULLIF(LTRIM(RTRIM(approval_status)), ''), NULLIF(LTRIM(RTRIM(status)), ''), 'Draft') = @previousStatus",
+                    new
+                    {
                         Id = id,
+                        previousStatus,
                         newStatus,
                         correctiveAction,
                         correctiveOwner,
@@ -699,7 +909,27 @@ namespace WadiAlAin.Infrastructure.Services
                         actedAt = nowIso
                     }, trans);
 
+                if (rowsAffected == 0)
+                {
+                    trans.Rollback();
+                    return Result<bool>.Fail("تغيرت حالة التقرير من قبل مستخدم آخر، يرجى تحديث الصفحة والمحاولة مرة أخرى.");
+                }
+
                 trans.Commit();
+
+                try
+                {
+                    await _audit.LogActionAsync(
+                        "DynamicReportApproval",
+                        id,
+                        action,
+                        userId,
+                        actorName,
+                        JsonSerializer.Serialize(new { approval_status = previousStatus }),
+                        JsonSerializer.Serialize(new { approval_status = newStatus, comments, stepName }));
+                }
+                catch { }
+
                 return Result<bool>.Ok(true, "تم تسجيل قرار الاعتماد بنجاح.");
             }
             catch (Exception ex)
@@ -709,15 +939,23 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<bool>> DeleteTemplateAsync(int id)
+        public async Task<Result<bool>> DeleteTemplateAsync(int id, int userId = 0, string username = "", string role = "")
         {
             using var conn = _db.CreateConnection();
             conn.Open();
             using var trans = conn.BeginTransaction();
             try
             {
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role);
+                if (!secCtx.IsActive)
+                    return Result<bool>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+
+                var caps = secCtx.Capabilities;
+                if (!caps.IsAdmin && !caps.IsGeneralManager && !caps.IsQualityManager && !caps.CanDesignReports && !secCtx.HasPermission("design_dynamic_reports"))
+                    return Result<bool>.Fail("غير مصرح لك بحذف قوالب التقارير.");
+
                 var report = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT id FROM dr_reports WHERE id = @Id", new { Id = id }, trans);
+                    "SELECT id, name FROM dr_reports WHERE id = @Id", new { Id = id }, trans);
 
                 if (report == null)
                     return Result<bool>.Fail("لم يتم العثور على التقرير.");
@@ -731,7 +969,8 @@ namespace WadiAlAin.Infrastructure.Services
                 // 2. Delete approvals for all records belonging to this report
                 await conn.ExecuteAsync(@"
                     DELETE FROM report_approvals 
-                    WHERE record_id IN (SELECT id FROM dr_records WHERE report_id = @Id)",
+                    WHERE entity_type = 'DynamicReport'
+                      AND record_id IN (SELECT id FROM dr_records WHERE report_id = @Id)",
                     new { Id = id }, trans);
 
                 // 3. Delete records belonging to this report
@@ -771,6 +1010,13 @@ namespace WadiAlAin.Infrastructure.Services
                     new { Id = id }, trans);
 
                 trans.Commit();
+
+                try
+                {
+                    await _audit.LogActionAsync("DynamicReportTemplate", id, "DeleteTemplate", userId, username, JsonSerializer.Serialize(new { name = (string?)report.name }), null);
+                }
+                catch { }
+
                 return Result<bool>.Ok(true, "تم حذف التقرير وكافة بياناته وسجلاته بنجاح.");
             }
             catch (Exception ex)
@@ -780,7 +1026,7 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<bool>> DeleteRecordAsync(int id)
+        public async Task<Result<bool>> DeleteRecordAsync(int id, int userId = 0, string username = "", string role = "")
         {
             using var conn = _db.CreateConnection();
             conn.Open();
@@ -788,10 +1034,26 @@ namespace WadiAlAin.Infrastructure.Services
             try
             {
                 var record = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT id FROM dr_records WHERE id = @Id", new { Id = id }, trans);
+                    "SELECT id, approval_status, status, created_by FROM dr_records WHERE id = @Id", new { Id = id }, trans);
 
                 if (record == null)
                     return Result<bool>.Fail("لم يتم العثور على السجل.");
+
+                var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
+                string existingStatus = (string?)record.approval_status ?? (string?)record.status ?? "Draft";
+                if (!caps.IsAdmin && !caps.IsGeneralManager)
+                {
+                    var userObj = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                        "SELECT full_name FROM Users WHERE id = @UserId", new { UserId = userId }, trans);
+                    string fullName = (string?)userObj?.full_name ?? username;
+                    string createdBy = (string?)record.created_by ?? string.Empty;
+
+                    bool isCreator = string.Equals(createdBy, username, StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(createdBy, fullName, StringComparison.OrdinalIgnoreCase);
+
+                    if (existingStatus != "Draft" || !isCreator)
+                        return Result<bool>.Fail("غير مصرح لك بحذف هذا السجل أو تم إرساله للاعتماد بالفعل.");
+                }
 
                 // 1. Delete values for this record
                 await conn.ExecuteAsync(@"
@@ -800,7 +1062,7 @@ namespace WadiAlAin.Infrastructure.Services
 
                 // 2. Delete approvals for this record
                 await conn.ExecuteAsync(@"
-                    DELETE FROM report_approvals WHERE record_id = @Id",
+                    DELETE FROM report_approvals WHERE entity_type = 'DynamicReport' AND record_id = @Id",
                     new { Id = id }, trans);
 
                 // 3. Delete the record itself
@@ -809,6 +1071,13 @@ namespace WadiAlAin.Infrastructure.Services
                     new { Id = id }, trans);
 
                 trans.Commit();
+
+                try
+                {
+                    await _audit.LogActionAsync("DynamicReportRecord", id, "DeleteRecord", userId, username, JsonSerializer.Serialize(new { approval_status = existingStatus }), null);
+                }
+                catch { }
+
                 return Result<bool>.Ok(true, "تم حذف سجل التقرير بنجاح.");
             }
             catch (Exception ex)
@@ -818,11 +1087,17 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<bool>> UpdateTemplateAsync(int id, JsonElement body)
+        public async Task<Result<bool>> UpdateTemplateAsync(int id, JsonElement body, int userId = 0, string username = "", string role = "")
         {
             using var conn = _db.CreateConnection();
             try
             {
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, null, userId, role);
+                if (!secCtx.IsActive)
+                    return Result<bool>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+                if (!secCtx.HasPermission("design_dynamic_reports") && !secCtx.Capabilities.CanDesignReports)
+                    return Result<bool>.Fail("غير مصرح لك بتعديل قوالب التقارير.");
+
                 var report = await conn.QuerySingleOrDefaultAsync<dynamic>(
                     "SELECT id FROM dr_reports WHERE id = @Id", new { Id = id });
 
@@ -843,7 +1118,10 @@ namespace WadiAlAin.Infrastructure.Services
                 int? rawCatId = body.GetIntOrNull("category_id", "categoryId");
                 int? categoryId = (rawCatId.HasValue && rawCatId.Value > 0) ? rawCatId : null;
                 int? rawWfId = body.GetIntOrNull("workflow_id", "workflowId");
-                int? workflowId = (rawWfId.HasValue && rawWfId.Value > 0) ? rawWfId : null;
+                int? workflowId = (rawWfId.HasValue && rawWfId.Value > 0)
+                    ? rawWfId
+                    : (!string.IsNullOrWhiteSpace(approvalType) ? ApprovalSecurityHelper.ResolveWorkflowIdForApprovalType(approvalType) : null);
+                bool clearWorkflow = string.Equals(approvalType?.Trim(), "none", StringComparison.OrdinalIgnoreCase);
 
                 await conn.ExecuteAsync(@"
                     UPDATE dr_reports SET
@@ -853,7 +1131,7 @@ namespace WadiAlAin.Infrastructure.Services
                         icon = COALESCE(@icon, icon),
                         sort_order = COALESCE(@sortOrder, sort_order),
                         category_id = COALESCE(@categoryId, category_id),
-                        workflow_id = COALESCE(@workflowId, workflow_id),
+                        workflow_id = CASE WHEN @clearWorkflow = 1 THEN NULL ELSE COALESCE(@workflowId, workflow_id) END,
                         orientation = COALESCE(@orientation, orientation),
                         approval_type = COALESCE(@approvalType, approval_type),
                         doc_number = COALESCE(@docNumber, doc_number),
@@ -872,6 +1150,7 @@ namespace WadiAlAin.Infrastructure.Services
                         sortOrder,
                         categoryId,
                         workflowId,
+                        clearWorkflow = clearWorkflow ? 1 : 0,
                         orientation,
                         approvalType,
                         docNumber,
@@ -889,13 +1168,18 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<int>> SaveTemplateAsync(JsonElement body)
+        public async Task<Result<int>> SaveTemplateAsync(JsonElement body, int userId = 0, string username = "", string role = "")
         {
             using var conn = _db.CreateConnection();
             conn.Open();
             using var trans = conn.BeginTransaction();
             try
             {
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role);
+                if (!secCtx.IsActive)
+                    return Result<int>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+                if (!secCtx.HasPermission("design_dynamic_reports") && !secCtx.Capabilities.CanDesignReports)
+                    return Result<int>.Fail("غير مصرح لك بإنشاء قوالب التقارير.");
                 int reportId = body.GetInt("id", null, 0);
                 bool isNewReport = reportId <= 0;
                 int? rawCatId = body.GetIntOrNull("category_id", "categoryId");
@@ -912,7 +1196,9 @@ namespace WadiAlAin.Infrastructure.Services
                 string? issueDate = body.GetStringOrNull("issue_date", "issueDate");
                 string? headerConfigJson = body.GetStringOrNull("header_config_json", "headerConfigJson");
                 int? rawWfId = body.GetIntOrNull("workflow_id", "workflowId");
-                int? workflowId = (rawWfId.HasValue && rawWfId.Value > 0) ? rawWfId : null;
+                int? workflowId = (rawWfId.HasValue && rawWfId.Value > 0)
+                    ? rawWfId
+                    : ApprovalSecurityHelper.ResolveWorkflowIdForApprovalType(approvalType);
                 string now = DateTime.UtcNow.ToString("o");
 
                 if (reportId > 0)
@@ -1125,19 +1411,19 @@ namespace WadiAlAin.Infrastructure.Services
                             "SELECT id AS Id, code AS Code, permissions_json AS PermissionsJson FROM CustomRoles",
                             transaction: trans)).ToList();
 
-                        foreach (var role in roles)
+                        foreach (var customRole in roles)
                         {
                             var perms = new List<string>();
-                            if (!string.IsNullOrWhiteSpace(role.PermissionsJson))
+                            if (!string.IsNullOrWhiteSpace(customRole.PermissionsJson))
                             {
                                 try
                                 {
-                                    perms = JsonSerializer.Deserialize<List<string>>(role.PermissionsJson) ?? new List<string>();
+                                    perms = JsonSerializer.Deserialize<List<string>>(customRole.PermissionsJson) ?? new List<string>();
                                 }
                                 catch { }
                             }
 
-                            var codeLower = (role.Code ?? "").Trim().ToLowerInvariant();
+                            var codeLower = (customRole.Code ?? "").Trim().ToLowerInvariant();
                             bool isAdminOrManager = codeLower == "admin" ||
                                                     codeLower == "qualitymanager" ||
                                                     codeLower == "factorymanager" ||
@@ -1172,7 +1458,7 @@ namespace WadiAlAin.Infrastructure.Services
                                     string updatedJson = JsonSerializer.Serialize(perms);
                                     await conn.ExecuteAsync(
                                         "UPDATE CustomRoles SET permissions_json = @PermissionsJson WHERE id = @RoleId",
-                                        new { PermissionsJson = updatedJson, RoleId = role.Id }, trans);
+                                        new { PermissionsJson = updatedJson, RoleId = customRole.Id }, trans);
                                 }
                             }
                         }

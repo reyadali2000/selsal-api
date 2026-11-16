@@ -59,8 +59,13 @@ namespace WadiAlAin.Domain.Entities
         public string? BranchName { get; set; }
         public int? ShiftId { get; set; }
         public string? ShiftName { get; set; }
+        public string? Title { get; set; }
+        public string? Notes { get; set; }
+        public int? ReportVersionId { get; set; }
         public string? Status { get; set; }
         public string ApprovalStatus { get; set; } = "Pending_QM";
+        public string? QsApprovedBy { get; set; }
+        public string? QsApprovedAt { get; set; }
         public string? QmApprovedBy { get; set; }
         public string? QmApprovedAt { get; set; }
         public string? GmApprovedBy { get; set; }
@@ -68,7 +73,36 @@ namespace WadiAlAin.Domain.Entities
         public string? RejectionReason { get; set; }
         public string? RejectedBy { get; set; }
         public string? RejectedAt { get; set; }
+        public string? DataJson { get; set; }
         public string? ClientUuid { get; set; }
+        public int RejectionCount { get; set; }
+        public bool IsCompliant { get; set; } = true;
+        public int? RecordSerial { get; set; }
+        public string? RecordCode { get; set; }
+    }
+
+    public class ReportApproval : Entity
+    {
+        public string EntityType { get; set; } = "DynamicReport";
+        public int RecordId { get; set; }
+        public int? StepId { get; set; }
+        public string? StepName { get; set; }
+        public string Action { get; set; } = string.Empty;
+        public string? ActedBy { get; set; }
+        public int? ActedByUserId { get; set; }
+        public string? ActionByPosition { get; set; }
+        public string? ActedAt { get; set; }
+        public string? Comments { get; set; }
+        public string? PreviousStatus { get; set; }
+        public string? NewStatus { get; set; }
+        public byte[]? SignatureSnapshotBlob { get; set; }
+        public string? SignatureSnapshotPath { get; set; }
+        public string? SignatureHash { get; set; }
+        public string? SignatureType { get; set; }
+        public string? DocumentHash { get; set; }
+        public int? ActorId { get; set; }
+        public string? ActorName { get; set; }
+        public string? Role { get; set; }
     }
 
     public class ReportValue : Entity

@@ -33,8 +33,45 @@ namespace WadiAlAin.Infrastructure.Services
             return await conn.QueryAsync<Shift>(sql, new { BranchId = branchId });
         }
 
-        public async Task<Result<Shift>> SaveShiftAsync(JsonElement body)
+        private static async Task<(bool Ok, UserSecurityContext SecCtx, string Error)> AuthorizeAndCheckBranchAsync(
+            System.Data.IDbConnection conn,
+            System.Data.IDbTransaction? trans,
+            int actorUserId,
+            string actorRole,
+            string requiredPermission,
+            string denialMessage,
+            string? tableName = null,
+            int recordId = 0,
+            string notFoundMessage = "لم يتم العثور على السجل.")
         {
+            var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, actorUserId, actorRole);
+            if (!secCtx.IsActive || !secCtx.HasPermission(requiredPermission))
+                return (false, secCtx, denialMessage);
+
+            if (!string.IsNullOrEmpty(tableName) && recordId > 0)
+            {
+                var existing = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                    $"SELECT id, branch_id FROM {tableName} WHERE id = @Id",
+                    new { Id = recordId },
+                    transaction: trans);
+
+                if (existing == null)
+                    return (false, secCtx, notFoundMessage);
+
+                if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0)
+                {
+                    int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existing.branch_id);
+                    if (recBranch != secCtx.BranchId.Value)
+                        return (false, secCtx, "غير مصرح: لا يمكنك تعديل أو حذف سجل يتبع فرعاً آخر.");
+                }
+            }
+
+            return (true, secCtx, string.Empty);
+        }
+
+        public async Task<Result<Shift>> SaveShiftAsync(int actorUserId, string actorRole, JsonElement body)
+        {
+            int id = body.GetInt("id", null, 0);
             int branchId = body.GetInt("branchId", "branch_id", 1);
             string name = body.GetString("name", null, null, "");
             string startTime = body.GetString("startTime", "start_time", null, "");
@@ -46,6 +83,15 @@ namespace WadiAlAin.Infrastructure.Services
                 return Result<Shift>.Fail("اسم الوردية مطلوب.");
 
             using var conn = _db.CreateConnection();
+            var (ok, secCtx, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_shifts",
+                "غير مصرح: لا يملك صلاحية إدارة الورديات (manage_shifts).",
+                id > 0 ? "Shifts" : null, id, "لم يتم العثور على الوردية.");
+            if (!ok)
+                return Result<Shift>.Fail(err);
+
+            if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0)
+                branchId = secCtx.BranchId.Value;
 
             var shift = new Shift
             {
@@ -56,8 +102,6 @@ namespace WadiAlAin.Infrastructure.Services
                 SeasonName = seasonName.Trim(),
                 IsActive = isActive
             };
-
-            int id = body.GetInt("id", null, 0);
 
             if (id > 0)
             {
@@ -102,18 +146,32 @@ namespace WadiAlAin.Infrastructure.Services
             return Result<Shift>.Ok(shift, "تم حفظ بيانات الوردية بنجاح.");
         }
 
-        public async Task<Result<bool>> ToggleShiftActiveAsync(int id, JsonElement body)
+        public async Task<Result<bool>> ToggleShiftActiveAsync(int actorUserId, string actorRole, int id, JsonElement body)
         {
             bool isActive = body.GetBool("isActive", "is_active", false);
             using var conn = _db.CreateConnection();
+            var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_shifts",
+                "غير مصرح: لا يملك صلاحية إدارة الورديات (manage_shifts).",
+                "Shifts", id, "لم يتم العثور على الوردية.");
+            if (!ok)
+                return Result<bool>.Fail(err);
+
             await conn.ExecuteAsync("UPDATE Shifts SET is_active = @IsActive WHERE id = @Id", 
                 new { IsActive = isActive ? 1 : 0, Id = id });
             return Result<bool>.Ok(true, "تم تحديث حالة الوردية بنجاح.");
         }
 
-        public async Task<Result<bool>> DeleteShiftAsync(int id)
+        public async Task<Result<bool>> DeleteShiftAsync(int actorUserId, string actorRole, int id)
         {
             using var conn = _db.CreateConnection();
+            var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_shifts",
+                "غير مصرح: لا يملك صلاحية إدارة الورديات (manage_shifts).",
+                "Shifts", id, "لم يتم العثور على الوردية.");
+            if (!ok)
+                return Result<bool>.Fail(err);
+
             try
             {
                 int rows = await conn.ExecuteAsync("DELETE FROM Shifts WHERE id = @Id", new { Id = id });
@@ -157,8 +215,9 @@ namespace WadiAlAin.Infrastructure.Services
             return await conn.QueryAsync<Product>(sql, new { BranchId = branchId });
         }
 
-        public async Task<Result<Product>> SaveProductAsync(JsonElement body)
+        public async Task<Result<Product>> SaveProductAsync(int actorUserId, string actorRole, JsonElement body)
         {
+            int id = body.GetInt("id", null, 0);
             int branchId = body.GetInt("branchId", "branch_id", 1);
             string name = body.GetString("name", null, null, "");
             decimal volume = body.GetDecimal("volumeLiters", "volume_liters", 0m);
@@ -167,6 +226,15 @@ namespace WadiAlAin.Infrastructure.Services
                 return Result<Product>.Fail("اسم العبوة مطلوب.");
 
             using var conn = _db.CreateConnection();
+            var (ok, secCtx, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_products",
+                "غير مصرح: لا يملك صلاحية إدارة المنتجات والعبوات (manage_products).",
+                id > 0 ? "Products" : null, id, "لم يتم العثور على العبوة.");
+            if (!ok)
+                return Result<Product>.Fail(err);
+
+            if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0)
+                branchId = secCtx.BranchId.Value;
 
             var product = new Product
             {
@@ -175,8 +243,6 @@ namespace WadiAlAin.Infrastructure.Services
                 VolumeLiters = volume,
                 IsActive = body.GetBool("isActive", "is_active", true)
             };
-
-            int id = body.GetInt("id", null, 0);
 
             if (id > 0)
             {
@@ -199,21 +265,38 @@ namespace WadiAlAin.Infrastructure.Services
             return Result<Product>.Ok(product, "تم حفظ بيانات العبوة بنجاح.");
         }
 
-        public async Task<Result<bool>> ToggleProductActiveAsync(int id, JsonElement body)
+        public async Task<Result<bool>> ToggleProductActiveAsync(int actorUserId, string actorRole, int id, JsonElement body)
         {
             bool isActive = body.GetBool("isActive", "is_active", false);
             using var conn = _db.CreateConnection();
+            var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_products",
+                "غير مصرح: لا يملك صلاحية إدارة المنتجات والعبوات (manage_products).",
+                "Products", id, "لم يتم العثور على العبوة.");
+            if (!ok)
+                return Result<bool>.Fail(err);
+
             await conn.ExecuteAsync("UPDATE Products SET is_active = @IsActive WHERE id = @Id", new { IsActive = isActive ? 1 : 0, Id = id });
             return Result<bool>.Ok(true, "تم تحديث حالة العبوة بنجاح.");
         }
 
-        public async Task<Result<bool>> DeleteProductAsync(int id)
+        public async Task<Result<bool>> DeleteProductAsync(int actorUserId, string actorRole, int id)
         {
             using var conn = _db.CreateConnection();
             conn.Open();
             using var trans = conn.BeginTransaction();
             try
             {
+                var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                    conn, trans, actorUserId, actorRole, "manage_products",
+                    "غير مصرح: لا يملك صلاحية إدارة المنتجات والعبوات (manage_products).",
+                    "Products", id, "لم يتم العثور على العبوة.");
+                if (!ok)
+                {
+                    trans.Rollback();
+                    return Result<bool>.Fail(err);
+                }
+
                 await conn.ExecuteAsync("DELETE FROM QualityStandards WHERE product_id = @Id", new { Id = id }, trans);
                 await conn.ExecuteAsync("DELETE FROM Products WHERE id = @Id", new { Id = id }, trans);
                 trans.Commit();
@@ -254,14 +337,24 @@ namespace WadiAlAin.Infrastructure.Services
             return await conn.QueryAsync<DailyWorker>(sql, new { BranchId = branchId });
         }
 
-        public async Task<Result<DailyWorker>> SaveDailyWorkerAsync(DailyWorker worker)
+        public async Task<Result<DailyWorker>> SaveDailyWorkerAsync(int actorUserId, string actorRole, DailyWorker worker)
         {
             if (string.IsNullOrWhiteSpace(worker.FullName))
                 return Result<DailyWorker>.Fail("اسم العامل مطلوب.");
 
             using var conn = _db.CreateConnection();
+            var (ok, secCtx, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_daily_workers",
+                "غير مصرح: لا يملك صلاحية إدارة العمالة اليومية (manage_daily_workers).",
+                worker.Id > 0 ? "DailyWorkers" : null, worker.Id, "لم يتم العثور على العامل.");
+            if (!ok)
+                return Result<DailyWorker>.Fail(err);
+
             var nameKey = worker.FullName.Trim();
             int branchId = worker.BranchId <= 0 ? 1 : worker.BranchId;
+            if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0)
+                branchId = secCtx.BranchId.Value;
+            worker.BranchId = branchId;
 
             if (worker.Id > 0)
             {
@@ -283,17 +376,31 @@ namespace WadiAlAin.Infrastructure.Services
             return Result<DailyWorker>.Ok(worker, "تم حفظ بيانات العامل بنجاح.");
         }
 
-        public async Task<Result<bool>> ToggleDailyWorkerActiveAsync(int id, JsonElement body)
+        public async Task<Result<bool>> ToggleDailyWorkerActiveAsync(int actorUserId, string actorRole, int id, JsonElement body)
         {
             bool isActive = body.GetBool("isActive", "is_active", false);
             using var conn = _db.CreateConnection();
+            var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_daily_workers",
+                "غير مصرح: لا يملك صلاحية إدارة العمالة اليومية (manage_daily_workers).",
+                "DailyWorkers", id, "لم يتم العثور على العامل.");
+            if (!ok)
+                return Result<bool>.Fail(err);
+
             await conn.ExecuteAsync("UPDATE DailyWorkers SET is_active = @IsActive WHERE id = @Id", new { IsActive = isActive ? 1 : 0, Id = id });
             return Result<bool>.Ok(true, "تم تحديث حالة العامل بنجاح.");
         }
 
-        public async Task<Result<bool>> DeleteDailyWorkerAsync(int id)
+        public async Task<Result<bool>> DeleteDailyWorkerAsync(int actorUserId, string actorRole, int id)
         {
             using var conn = _db.CreateConnection();
+            var (ok, _, err) = await AuthorizeAndCheckBranchAsync(
+                conn, null, actorUserId, actorRole, "manage_daily_workers",
+                "غير مصرح: لا يملك صلاحية إدارة العمالة اليومية (manage_daily_workers).",
+                "DailyWorkers", id, "لم يتم العثور على العامل.");
+            if (!ok)
+                return Result<bool>.Fail(err);
+
             await conn.ExecuteAsync("DELETE FROM DailyWorkers WHERE id = @Id", new { Id = id });
             return Result<bool>.Ok(true, "تم حذف العامل بنجاح.");
         }

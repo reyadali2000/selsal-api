@@ -34,33 +34,10 @@ namespace WadiAlAin.Api.Controllers
         [HttpGet("logs/{id}")]
         public async Task<ActionResult<Result<dynamic>>> GetLogById(int id)
         {
-            var res = await _waterService.GetLogByIdAsync(id);
-            if (!res.Success)
-                return NotFound(res);
-
             int? effectiveBranchId = GetEffectiveBranchId(null);
-            if (effectiveBranchId.HasValue)
-            {
-                try
-                {
-                    var json = System.Text.Json.JsonSerializer.SerializeToElement(res.Data);
-                    System.Text.Json.JsonElement logElem;
-                    if (json.TryGetProperty("Log", out logElem) || json.TryGetProperty("log", out logElem))
-                    {
-                        int? logBranchId = null;
-                        if (logElem.TryGetProperty("branch_id", out var bProp) && bProp.TryGetInt32(out var bVal))
-                        {
-                            logBranchId = bVal;
-                        }
-                        int effectiveLogBranch = (logBranchId == null || logBranchId == 0) ? 1 : logBranchId.Value;
-                        if (effectiveLogBranch != effectiveBranchId.Value)
-                        {
-                            return StatusCode(403, Result<dynamic>.Fail("غير مصرح لك بالاطلاع على سجلات تابعة لمصنع آخر."));
-                        }
-                    }
-                }
-                catch { }
-            }
+            var res = await _waterService.GetLogByIdAsync(id, effectiveBranchId);
+            if (!res.Success)
+                return MapFailureResult(res, notFoundOnMissing: true);
 
             return Ok(res);
         }
@@ -68,9 +45,11 @@ namespace WadiAlAin.Api.Controllers
         [HttpPost("logs")]
         public async Task<ActionResult<Result<int>>> SaveLog([FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _waterService.SaveLogAsync(body);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _waterService.SaveLogAsync(body, effectiveBranchId, userId, username, role);
             if (!res.Success)
-                return StatusCode(500, res);
+                return MapFailureResult(res);
             return Ok(res);
         }
 
@@ -78,25 +57,33 @@ namespace WadiAlAin.Api.Controllers
         [HttpPut("logs/{id}/approval")]
         public async Task<ActionResult<Result<bool>>> UpdateLogStatus(int id, [FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _waterService.UpdateLogStatusAsync(id, body);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _waterService.UpdateLogStatusAsync(id, body, effectiveBranchId, userId, username, role);
             if (!res.Success)
-                return StatusCode(500, res);
+                return MapFailureResult(res, notFoundOnMissing: true);
             return Ok(res);
         }
 
         [HttpPost("logs/{id}/micro")]
         public async Task<ActionResult<Result<bool>>> SaveMicroResults(int id, [FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _waterService.SaveMicroResultsAsync(id, body);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _waterService.SaveMicroResultsAsync(id, body, effectiveBranchId, userId, username, role);
             if (!res.Success)
-                return StatusCode(500, res);
+                return MapFailureResult(res, notFoundOnMissing: true);
             return Ok(res);
         }
 
         [HttpDelete("logs/{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteLog(int id)
         {
-            var res = await _waterService.DeleteLogAsync(id);
+            var (userId, username, role) = GetAuthenticatedUser();
+            int? effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _waterService.DeleteLogAsync(id, effectiveBranchId, userId, username, role);
+            if (!res.Success)
+                return MapFailureResult(res, notFoundOnMissing: true);
             return Ok(res);
         }
 
@@ -116,6 +103,16 @@ namespace WadiAlAin.Api.Controllers
             return Ok(res);
         }
 
+        private (int userId, string username, string role) GetAuthenticatedUser()
+        {
+            int userId = int.TryParse(
+                User.FindFirst("id")?.Value ?? User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value,
+                out int uid) ? uid : 0;
+            string username = User.FindFirst(System.Security.Claims.ClaimTypes.Name)?.Value ?? "Unknown";
+            string role = User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? "Unknown";
+            return (userId, username, role);
+        }
+
         private int? GetEffectiveBranchId(int? requestedBranchId)
         {
             var role = User.FindFirst(System.Security.Claims.ClaimTypes.Role)?.Value ?? "";
@@ -129,6 +126,18 @@ namespace WadiAlAin.Api.Controllers
             }
 
             return requestedBranchId;
+        }
+
+        private ActionResult<Result<T>> MapFailureResult<T>(Result<T> res, bool notFoundOnMissing = false)
+        {
+            string msg = res.Message ?? string.Empty;
+            if (msg.Contains("غير مصرح") || msg.Contains("لا يملك صلاحية"))
+                return StatusCode(403, res);
+            if (msg.Contains("تغيرت حالة") || msg.Contains("في حالة نهائية مغلقة") || msg.Contains("انتقال الحالة"))
+                return StatusCode(409, res);
+            if (notFoundOnMissing && msg.Contains("لم يتم العثور"))
+                return NotFound(res);
+            return BadRequest(res);
         }
     }
 }

@@ -14,6 +14,7 @@ namespace WadiAlAin.Infrastructure
         {
             services.AddSingleton<IDbConnectionFactory, SqlConnectionFactory>();
             services.AddSingleton<JwtTokenService>();
+            services.AddSingleton<ActiveUserValidator>();
             services.AddScoped<IAuthService, AuthService>();
             services.AddScoped<IMasterDataService, MasterDataService>();
             services.AddScoped<IWaterQualityService, WaterQualityService>();

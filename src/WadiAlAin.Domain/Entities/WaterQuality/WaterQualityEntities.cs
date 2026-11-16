@@ -28,6 +28,8 @@ namespace WadiAlAin.Domain.Entities
         public string? GmApprovedBy { get; set; }
         public string? GmApprovedAt { get; set; }
         public string? RejectedBy { get; set; }
+        public string? RejectedAt { get; set; }
+        public int RejectionCount { get; set; }
         public string? ProductName { get; set; }
         public string? BottleSize { get; set; }
         public string? ProductionDate { get; set; }

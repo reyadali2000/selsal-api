@@ -17,5 +17,6 @@ namespace WadiAlAin.Application.DTOs.Common
         public string? GmDecisionBy { get; set; }
         public string? GmDecisionNotes { get; set; }
         public int? RejectionCount { get; set; }
+        public string? ExpectedCurrentStatus { get; set; }
     }
 }

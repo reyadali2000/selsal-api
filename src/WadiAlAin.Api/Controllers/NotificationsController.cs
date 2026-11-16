@@ -1,3 +1,4 @@
+using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
@@ -18,7 +19,6 @@ namespace WadiAlAin.Api.Controllers
             _notificationsService = notificationsService;
         }
 
-        [AllowAnonymous]
         [HttpGet]
         public async Task<ActionResult<Result<IEnumerable<dynamic>>>> GetNotifications(
             [FromQuery] string? targetRole, 
@@ -26,20 +26,29 @@ namespace WadiAlAin.Api.Controllers
             [FromQuery] int? branchId, 
             [FromQuery] bool? isRead)
         {
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole) ? targetRole : role;
-            var notifs = await _notificationsService.GetNotificationsAsync(effectiveRole, branchId, isRead);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
+                ? targetRole
+                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveBranchId = GetEffectiveBranchId(branchId);
+
+            var notifs = await _notificationsService.GetNotificationsAsync(effectiveRole, effectiveBranchId, isRead);
             return Ok(Result<IEnumerable<dynamic>>.Ok(notifs));
         }
 
-        [AllowAnonymous]
         [HttpGet("unread-count")]
         public async Task<ActionResult<Result<int>>> GetUnreadCount(
             [FromQuery] string? role, 
             [FromQuery] string? targetRole,
             [FromQuery] int? branchId)
         {
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole) ? targetRole : role;
-            var res = await _notificationsService.GetUnreadCountAsync(effectiveRole, branchId);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
+                ? targetRole
+                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveBranchId = GetEffectiveBranchId(branchId);
+
+            var res = await _notificationsService.GetUnreadCountAsync(effectiveRole, effectiveBranchId);
             return Ok(res);
         }
 
@@ -67,9 +76,37 @@ namespace WadiAlAin.Api.Controllers
             [FromQuery] string? targetRole,
             [FromQuery] int? branchId)
         {
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole) ? targetRole : role;
-            var res = await _notificationsService.MarkAllAsReadAsync(effectiveRole, branchId);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
+                ? targetRole
+                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveBranchId = GetEffectiveBranchId(branchId);
+
+            var res = await _notificationsService.MarkAllAsReadAsync(effectiveRole, effectiveBranchId);
             return Ok(res);
+        }
+
+        private (int userId, string username, string? role) GetAuthenticatedUser()
+        {
+            int userId = int.TryParse(User.FindFirst("id")?.Value ?? User.FindFirst(ClaimTypes.NameIdentifier)?.Value, out int uid) ? uid : 0;
+            string username = User.FindFirst(ClaimTypes.Name)?.Value ?? "Unknown";
+            string? role = User.FindFirst(ClaimTypes.Role)?.Value;
+            return (userId, username, role);
+        }
+
+        private int? GetEffectiveBranchId(int? requestedBranchId)
+        {
+            var role = User.FindFirst(ClaimTypes.Role)?.Value ?? "";
+            bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+                               role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
+
+            var branchClaim = User.FindFirst("branch_id")?.Value;
+            if (!isSuperUser && int.TryParse(branchClaim, out int tokenBranchId) && tokenBranchId > 0)
+            {
+                return tokenBranchId;
+            }
+
+            return requestedBranchId;
         }
 
         [HttpDelete("{id}")]

@@ -103,8 +103,12 @@ namespace WadiAlAin.Api.Controllers
         public async Task<ActionResult<Result<int>>> SaveRecord([FromBody] System.Text.Json.JsonElement body)
         {
             var (userId, username, role) = GetAuthenticatedUser();
-            var res = await _dynamicService.SaveRecordAsync(userId, username, role, body);
-            if (!res.Success) return StatusCode(500, res);
+            var res = await _dynamicService.SaveRecordAsync(userId, username, role, body, GetEffectiveBranchId(null));
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                return BadRequest(res);
+            }
             return Ok(res);
         }
 
@@ -112,40 +116,71 @@ namespace WadiAlAin.Api.Controllers
         public async Task<ActionResult<Result<bool>>> AddApproval(int id, [FromBody] System.Text.Json.JsonElement body)
         {
             var (userId, username, role) = GetAuthenticatedUser();
-            var res = await _dynamicService.AddApprovalDecisionAsync(id, userId, username, role, body);
-            if (!res.Success) return StatusCode(500, res);
+            var res = await _dynamicService.AddApprovalDecisionAsync(id, userId, username, role, body, GetEffectiveBranchId(null));
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                if (res.Message.Contains("تغيرت حالة") || res.Message.Contains("في حالة نهائية مغلقة") || res.Message.Contains("انتقال الحالة")) return StatusCode(409, res);
+                return BadRequest(res);
+            }
             return Ok(res);
         }
 
         [HttpDelete("templates/{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteTemplate(int id)
         {
-            var res = await _dynamicService.DeleteTemplateAsync(id);
-            if (!res.Success) return BadRequest(res);
+            var (userId, username, role) = GetAuthenticatedUser();
+            var res = await _dynamicService.DeleteTemplateAsync(id, userId, username, role);
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                return BadRequest(res);
+            }
             return Ok(res);
         }
 
         [HttpDelete("records/{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteRecord(int id)
         {
-            var res = await _dynamicService.DeleteRecordAsync(id);
-            if (!res.Success) return BadRequest(res);
+            var (userId, username, role) = GetAuthenticatedUser();
+            var res = await _dynamicService.DeleteRecordAsync(id, userId, username, role);
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                return BadRequest(res);
+            }
             return Ok(res);
         }
 
         [HttpPut("templates/{id}")]
         public async Task<ActionResult<Result<bool>>> UpdateTemplate(int id, [FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _dynamicService.UpdateTemplateAsync(id, body);
-            if (!res.Success) return BadRequest(res);
+            var (userId, username, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<bool>.Fail("يجب تسجيل الدخول أولاً."));
+
+            var res = await _dynamicService.UpdateTemplateAsync(id, body, userId, username, role);
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                return BadRequest(res);
+            }
             return Ok(res);
         }
 
         [HttpPost("templates")]
         public async Task<ActionResult<Result<int>>> SaveTemplate([FromBody] System.Text.Json.JsonElement body)
         {
-            var res = await _dynamicService.SaveTemplateAsync(body);
-            if (!res.Success) return StatusCode(500, res);
+            var (userId, username, role) = GetAuthenticatedUser();
+            if (userId <= 0)
+                return Unauthorized(Result<int>.Fail("يجب تسجيل الدخول أولاً."));
+
+            var res = await _dynamicService.SaveTemplateAsync(body, userId, username, role);
+            if (!res.Success)
+            {
+                if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);
+                return StatusCode(500, res);
+            }
             return Ok(res);
         }
 

@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net.WebSockets;
+using System.Security.Claims;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Http;
@@ -33,6 +34,26 @@ namespace WadiAlAin.Infrastructure.Services
             var branchStr = context.Request.Query["branchId"].ToString();
             int? branchId = int.TryParse(branchStr, out var b) && b > 0 ? b : null;
             var username = context.Request.Query["username"].ToString();
+
+            if (context.User?.Identity?.IsAuthenticated == true)
+            {
+                var tokenRole = context.User.FindFirst(ClaimTypes.Role)?.Value;
+                if (!string.IsNullOrWhiteSpace(tokenRole))
+                    role = tokenRole;
+
+                var tokenUsername = context.User.FindFirst(ClaimTypes.Name)?.Value;
+                if (!string.IsNullOrWhiteSpace(tokenUsername))
+                    username = tokenUsername;
+
+                bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+                                   role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
+
+                var branchClaim = context.User.FindFirst("branch_id")?.Value;
+                if (!isSuperUser && int.TryParse(branchClaim, out var tokenBranchId) && tokenBranchId > 0)
+                {
+                    branchId = tokenBranchId;
+                }
+            }
 
             var client = new ConnectedClient
             {

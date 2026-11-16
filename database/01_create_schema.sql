@@ -270,6 +270,7 @@ BEGIN
         rejection_count INT NOT NULL DEFAULT 0
     );
     CREATE INDEX idx_water_logs_branch_date ON dbo.WaterQualityLogs(branch_id, created_at);
+    CREATE INDEX IX_WaterQualityLogs_Approval_Branch ON dbo.WaterQualityLogs(approval_status, branch_id);
     PRINT 'Created table: dbo.WaterQualityLogs';
 END
 GO
@@ -416,6 +417,7 @@ BEGIN
         gm_decision_notes NVARCHAR(MAX) NULL,
         rejection_count INT NOT NULL DEFAULT 0
     );
+    CREATE INDEX IX_HygieneReports_Approval_Branch ON dbo.HygieneReports(approval_status, branch_id);
     PRINT 'Created table: dbo.HygieneReports';
 END
 GO
@@ -512,6 +514,7 @@ BEGIN
         branch_name NVARCHAR(200) NULL,
         rejection_count INT NOT NULL DEFAULT 0
     );
+    CREATE INDEX IX_RawMaterialReports_Approval_Branch ON dbo.RawMaterialReports(approval_status, branch_id);
     PRINT 'Created table: dbo.RawMaterialReports';
 END
 GO
@@ -592,6 +595,7 @@ BEGIN
         workflow_id INT NULL,
         current_version_id INT NULL,
         code NVARCHAR(100) NULL,
+        header_config_json NVARCHAR(MAX) NULL,
         created_at NVARCHAR(50) NULL,
         updated_at NVARCHAR(50) NULL
     );
@@ -707,12 +711,21 @@ BEGIN
         gm_decision_by NVARCHAR(200) NULL,
         gm_decision_at NVARCHAR(50) NULL,
         gm_decision_notes NVARCHAR(MAX) NULL,
+        title NVARCHAR(255) NULL,
+        notes NVARCHAR(MAX) NULL,
+        report_version_id INT NULL,
+        qs_approved_by NVARCHAR(200) NULL,
+        qs_approved_at NVARCHAR(50) NULL,
+        data_json NVARCHAR(MAX) NULL,
         client_uuid NVARCHAR(64) NULL,
-        is_compliant BIT NULL DEFAULT 1,
-        rejection_count INT NOT NULL DEFAULT 0
+        is_compliant BIT NOT NULL DEFAULT 1,
+        rejection_count INT NOT NULL DEFAULT 0,
+        record_serial INT NULL,
+        record_code NVARCHAR(50) NULL
     );
     CREATE INDEX idx_dr_records_report ON dbo.dr_records(report_id, created_at);
-    CREATE UNIQUE INDEX IX_dr_records_client_uuid ON dbo.dr_records(client_uuid) WHERE client_uuid IS NOT NULL;
+    CREATE UNIQUE INDEX UX_dr_records_client_uuid ON dbo.dr_records(client_uuid) WHERE client_uuid IS NOT NULL AND client_uuid <> '';
+    CREATE INDEX IX_dr_records_approval_branch ON dbo.dr_records(approval_status, branch_id) INCLUDE (report_id, created_at, created_by);
     PRINT 'Created table: dbo.dr_records';
 END
 GO
@@ -724,7 +737,12 @@ BEGIN
         id INT IDENTITY(1,1) PRIMARY KEY,
         record_id INT NOT NULL FOREIGN KEY REFERENCES dbo.dr_records(id) ON DELETE CASCADE,
         field_id INT NOT NULL FOREIGN KEY REFERENCES dbo.dr_fields(id) ON DELETE NO ACTION,
-        value NVARCHAR(MAX) NULL
+        value NVARCHAR(MAX) NULL,
+        string_value NVARCHAR(MAX) NULL,
+        numeric_value DECIMAL(18,4) NULL,
+        bool_value BIT NULL,
+        date_value NVARCHAR(100) NULL,
+        json_value NVARCHAR(MAX) NULL
     );
     CREATE INDEX idx_dr_values_record ON dbo.dr_values(record_id);
     PRINT 'Created table: dbo.dr_values';
@@ -751,6 +769,25 @@ BEGIN
 END
 GO
 
+IF OBJECT_ID(N'dbo.dr_reports', N'U') IS NOT NULL
+   AND OBJECT_ID(N'dbo.report_workflows', N'U') IS NOT NULL
+   AND NOT EXISTS (
+       SELECT 1
+       FROM sys.foreign_keys fk
+       JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id
+       JOIN sys.columns c ON fkc.parent_object_id = c.object_id AND fkc.parent_column_id = c.column_id
+       WHERE fk.parent_object_id = OBJECT_ID(N'dbo.dr_reports')
+         AND fk.referenced_object_id = OBJECT_ID(N'dbo.report_workflows')
+         AND c.name = N'workflow_id'
+   )
+BEGIN
+    ALTER TABLE dbo.dr_reports
+        ADD CONSTRAINT FK_dr_reports_workflow_id
+        FOREIGN KEY (workflow_id) REFERENCES dbo.report_workflows(id) ON DELETE SET NULL;
+    PRINT 'Added FK_dr_reports_workflow_id';
+END
+GO
+
 -- 33. خطوات مسار الاعتماد (report_workflow_steps)
 IF OBJECT_ID(N'dbo.report_workflow_steps', N'U') IS NULL
 BEGIN
@@ -774,7 +811,8 @@ IF OBJECT_ID(N'dbo.report_approvals', N'U') IS NULL
 BEGIN
     CREATE TABLE dbo.report_approvals (
         id INT IDENTITY(1,1) PRIMARY KEY,
-        record_id INT NOT NULL FOREIGN KEY REFERENCES dbo.dr_records(id) ON DELETE CASCADE,
+        entity_type NVARCHAR(50) NOT NULL DEFAULT N'DynamicReport',
+        record_id INT NOT NULL,
         step_id INT NULL FOREIGN KEY REFERENCES dbo.report_workflow_steps(id) ON DELETE SET NULL,
         step_name NVARCHAR(200) NULL,
         action NVARCHAR(50) NOT NULL,
@@ -789,9 +827,14 @@ BEGIN
         signature_hash NVARCHAR(255) NULL,
         signature_type NVARCHAR(50) NULL,
         action_by_position NVARCHAR(200) NULL,
-        document_hash NVARCHAR(255) NULL
+        document_hash NVARCHAR(255) NULL,
+        actor_id INT NULL,
+        actor_name NVARCHAR(200) NULL,
+        role NVARCHAR(100) NULL
     );
     CREATE INDEX idx_report_approvals_record ON dbo.report_approvals(record_id);
+    CREATE INDEX IX_report_approvals_record_id ON dbo.report_approvals(record_id);
+    CREATE INDEX IX_report_approvals_entity_record ON dbo.report_approvals(entity_type, record_id);
     PRINT 'Created table: dbo.report_approvals';
 END
 GO

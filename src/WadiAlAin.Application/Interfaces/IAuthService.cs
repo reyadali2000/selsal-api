@@ -10,13 +10,14 @@ namespace WadiAlAin.Application.Interfaces
         Task<Result<UserDto>> GetCurrentUserAsync(int userId);
         Task<Result<bool>> ChangePasswordAsync(int userId, ChangePasswordRequest request);
         Task<Result<UserSignatureDto?>> GetSignatureAsync(int userId);
-        Task<Result<bool>> SaveSignatureAsync(int userId, UserSignatureDto dto);
-        Task<Result<bool>> DeleteSignatureAsync(int userId);
-        Task<IEnumerable<dynamic>> GetAllUsersAsync(int? branchId);
-        Task<Result<int>> SaveUserAsync(System.Text.Json.JsonElement body);
-        Task<Result<bool>> ToggleUserActiveAsync(int id, System.Text.Json.JsonElement body);
+        Task<Result<bool>> SaveSignatureAsync(int actorUserId, string actorRole, int targetUserId, UserSignatureDto dto);
+        Task<Result<bool>> DeleteSignatureAsync(int actorUserId, string actorRole, int targetUserId);
+        Task<Result<IEnumerable<dynamic>>> GetAllUsersAsync(int actorUserId, string actorRole, int? branchId);
+        Task<Result<IEnumerable<dynamic>>> GetSignerDirectoryAsync(int actorUserId, string actorRole);
+        Task<Result<int>> SaveUserAsync(int actorUserId, string actorRole, System.Text.Json.JsonElement body);
+        Task<Result<bool>> ToggleUserActiveAsync(int actorUserId, string actorRole, int id, System.Text.Json.JsonElement body);
         Task<IEnumerable<Role>> GetAllRolesAsync();
-        Task<Result<bool>> SaveRoleAsync(System.Text.Json.JsonElement body);
-        Task<Result<bool>> DeleteRoleAsync(int id);
+        Task<Result<bool>> SaveRoleAsync(int actorUserId, string actorRole, System.Text.Json.JsonElement body);
+        Task<Result<bool>> DeleteRoleAsync(int actorUserId, string actorRole, int id);
     }
 }

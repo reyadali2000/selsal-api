@@ -33,6 +33,30 @@ builder.Services.AddAuthentication(options =>
         ValidAudience = jwtSettings["Audience"] ?? "WadiAlAin.App",
         ClockSkew = TimeSpan.Zero
     };
+    options.Events = new JwtBearerEvents
+    {
+        OnMessageReceived = context =>
+        {
+            var accessToken = context.Request.Query["access_token"];
+            var path = context.HttpContext.Request.Path;
+            if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/ws/notifications"))
+            {
+                context.Token = accessToken;
+            }
+            return Task.CompletedTask;
+        },
+        OnTokenValidated = async context =>
+        {
+            // التحقق الحي من أن المستخدم ما زال نشطاً ومزامنة دوره وفرعه الفعليين من قاعدة البيانات
+            var validator = context.HttpContext.RequestServices
+                .GetRequiredService<WadiAlAin.Infrastructure.Authentication.ActiveUserValidator>();
+            var error = await validator.ValidateAndSyncAsync(context.Principal);
+            if (error != null)
+            {
+                context.Fail(error);
+            }
+        }
+    };
 });
 
 builder.Services.AddAuthorization();
@@ -106,6 +130,9 @@ app.UseSwaggerUI(c =>
 
 app.UseCors("AllowAll");
 
+app.UseAuthentication();
+app.UseAuthorization();
+
 app.UseWebSockets(new WebSocketOptions
 {
     KeepAliveInterval = TimeSpan.FromSeconds(30),
@@ -131,9 +158,6 @@ app.Use(async (context, next) =>
         await next();
     }
 });
-
-app.UseAuthentication();
-app.UseAuthorization();
 
 app.MapControllers();
 
