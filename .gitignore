@@ -36,3 +36,7 @@ publish/
 *.swp
 *~.nib
 
+# Local environment secrets
+.env
+docker/.env
+

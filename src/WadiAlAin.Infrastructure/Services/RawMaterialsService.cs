@@ -102,7 +102,10 @@ namespace WadiAlAin.Infrastructure.Services
                 string? ncrNumber = reportElem.GetStringOrNull("ncrNumber", "ncr_number");
                 string generalNotes = reportElem.GetString("generalNotes", "general_notes", null, "");
                 string annexNotes = reportElem.GetString("annexNotes", "annex_notes", null, "");
-                string approvalStatus = reportElem.GetString("approvalStatus", "approval_status", null, "Pending_QM");
+                string requestedStatus = reportElem.GetString("approvalStatus", "approval_status", null, "Pending_QM");
+                string approvalStatus = requestedStatus is "Draft" or "مسودة" or "Pending_Lab" or "Pending_QS" or "Pending_QM" or "Pending_QM_Decision"
+                    ? requestedStatus
+                    : "Pending_QM";
                 string categoryKey = reportElem.GetString("categoryKey", "category_key", null, "raw_material");
                 string annexCode = reportElem.GetString("annexCode", "annex_code", null, "");
                 string annexTitle = reportElem.GetString("annexTitle", "annex_title", null, "");
@@ -180,11 +183,12 @@ namespace WadiAlAin.Infrastructure.Services
                         return Result<int>.Fail($"لا يمكن تعديل بيانات التقرير في حالته الحالية ({existingStatus}).");
 
                     isNewReviewCycle = (existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
-                                       (approvalStatus is "Pending_Lab" or "Pending_QS" or "Pending_QM" or "Approved");
+                                       (approvalStatus is "Pending_Lab" or "Pending_QS" or "Pending_QM");
                     isResubmission = isNewReviewCycle ||
                                      ((existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
                                       approvalStatus == "Pending_QM_Decision");
 
+                    // منع تزوير أختام الاعتماد أو قرارات الإدارة عبر SaveReportAsync؛ لا تُعدّل إلا عبر مسار الاعتماد الرسمي
                     await conn.ExecuteAsync(@"
                         UPDATE RawMaterialReports SET
                             category_key = @categoryKey, annex_code = @annexCode, annex_title = @annexTitle,
@@ -195,15 +199,15 @@ namespace WadiAlAin.Infrastructure.Services
                             action_hold = @actionHold, action_reject = @actionReject, action_return_to_supplier = @actionReturnToSupplier, action_ncr = @actionNcr,
                             ncr_number = @ncrNumber, general_notes = @generalNotes, annex_notes = @annexNotes,
                             approval_status = @approvalStatus, branch_id = @branchId, branch_name = @branchName,
-                            lab_responsible_name = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@labResponsibleName, lab_responsible_name) END,
-                            lab_responsible_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@labResponsibleAt, lab_responsible_at) END,
-                            qm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@qmApprovedBy, qm_approved_by) END,
-                            qm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@qmApprovedAt, qm_approved_at) END,
-                            gm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmApprovedBy, gm_approved_by) END,
-                            gm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmApprovedAt, gm_approved_at) END,
-                            rejected_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@rejectedBy, rejected_by) END,
+                            lab_responsible_name = CASE WHEN @clearStamps = 1 THEN NULL ELSE lab_responsible_name END,
+                            lab_responsible_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE lab_responsible_at END,
+                            qm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE qm_approved_by END,
+                            qm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE qm_approved_at END,
+                            gm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_approved_by END,
+                            gm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_approved_at END,
+                            rejected_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE rejected_by END,
                             rejected_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE rejected_at END,
-                            rejection_reason = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@rejectionReason, rejection_reason) END,
+                            rejection_reason = CASE WHEN @clearStamps = 1 THEN NULL ELSE rejection_reason END,
                             rejection_category = COALESCE(@rejectionCategory, rejection_category),
                             severity_level = COALESCE(@severityLevel, severity_level),
                             rejection_notes = COALESCE(@rejectionNotes, rejection_notes),
@@ -212,10 +216,10 @@ namespace WadiAlAin.Infrastructure.Services
                             corrective_action = COALESCE(@correctiveAction, corrective_action),
                             corrective_owner = COALESCE(@correctiveOwner, corrective_owner),
                             corrective_due_date = COALESCE(@correctiveDueDate, corrective_due_date),
-                            gm_decision = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecision, gm_decision) END,
-                            gm_decision_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionBy, gm_decision_by) END,
-                            gm_decision_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionAt, gm_decision_at) END,
-                            gm_decision_notes = CASE WHEN @clearStamps = 1 THEN NULL ELSE COALESCE(@gmDecisionNotes, gm_decision_notes) END
+                            gm_decision = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision END,
+                            gm_decision_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_by END,
+                            gm_decision_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_at END,
+                            gm_decision_notes = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_notes END
                         WHERE id = @reportId",
                         new
                         {
@@ -266,25 +270,22 @@ namespace WadiAlAin.Infrastructure.Services
                 }
                 else
                 {
+                    if (approvalStatus == "Pending_QM_Decision") approvalStatus = "Pending_QM";
                     reportId = await conn.QuerySingleAsync<int>(@"
                         INSERT INTO RawMaterialReports (
                             category_key, annex_code, annex_title, created_at, date_str, time_str, supplier_name, po_number,
                             material_name, receipt_number, received_quantity, inspected_quantity, accepted_quantity, rejected_quantity,
                             inspector_name, batch_number, quality_decision, action_hold, action_reject, action_return_to_supplier, action_ncr,
                             ncr_number, general_notes, annex_notes, approval_status, branch_id, branch_name,
-                            lab_responsible_name, lab_responsible_at, qm_approved_by, qm_approved_at, gm_approved_by, gm_approved_at,
-                            rejected_by, rejection_reason, rejection_category, severity_level, rejection_notes, affected_products,
-                            immediate_action, corrective_action, corrective_owner, corrective_due_date,
-                            gm_decision, gm_decision_by, gm_decision_at, gm_decision_notes
+                            rejection_category, severity_level, rejection_notes, affected_products,
+                            immediate_action, corrective_action, corrective_owner, corrective_due_date
                         ) VALUES (
                             @categoryKey, @annexCode, @annexTitle, @createdAt, @dateStr, @timeStr, @supplierName, @poNumber,
                             @materialName, @receiptNumber, @receivedQuantity, @inspectedQuantity, @acceptedQuantity, @rejectedQuantity,
                             @inspectorName, @batchNumber, @qualityDecision, @actionHold, @actionReject, @actionReturnToSupplier, @actionNcr,
                             @ncrNumber, @generalNotes, @annexNotes, @approvalStatus, @branchId, @branchName,
-                            @labResponsibleName, @labResponsibleAt, @qmApprovedBy, @qmApprovedAt, @gmApprovedBy, @gmApprovedAt,
-                            @rejectedBy, @rejectionReason, @rejectionCategory, @severityLevel, @rejectionNotes, @affectedProducts,
-                            @immediateAction, @correctiveAction, @correctiveOwner, @correctiveDueDate,
-                            @gmDecision, @gmDecisionBy, @gmDecisionAt, @gmDecisionNotes
+                            @rejectionCategory, @severityLevel, @rejectionNotes, @affectedProducts,
+                            @immediateAction, @correctiveAction, @correctiveOwner, @correctiveDueDate
                         );
                         SELECT CAST(SCOPE_IDENTITY() AS INT);",
                         new
@@ -292,9 +293,8 @@ namespace WadiAlAin.Infrastructure.Services
                             categoryKey, annexCode, annexTitle, createdAt, dateStr, timeStr, supplierName, poNumber, materialName, receiptNumber,
                             receivedQuantity, inspectedQuantity, acceptedQuantity, rejectedQuantity, inspectorName, batchNumber, qualityDecision,
                             actionHold, actionReject, actionReturnToSupplier, actionNcr, ncrNumber, generalNotes, annexNotes, approvalStatus,
-                            branchId, branchName, labResponsibleName, labResponsibleAt, qmApprovedBy, qmApprovedAt, gmApprovedBy, gmApprovedAt,
-                            rejectedBy, rejectionReason, rejectionCategory, severityLevel, rejectionNotes, affectedProducts, immediateAction,
-                            correctiveAction, correctiveOwner, correctiveDueDate, gmDecision, gmDecisionBy, gmDecisionAt, gmDecisionNotes
+                            branchId, branchName, rejectionCategory, severityLevel, rejectionNotes, affectedProducts, immediateAction,
+                            correctiveAction, correctiveOwner, correctiveDueDate
                         }, trans);
                 }
 

@@ -184,6 +184,8 @@ namespace WadiAlAin.Infrastructure.Services
             conn.Open();
             using var trans = conn.BeginTransaction();
 
+            string? clientUuid = null;
+            int? resolvedBranchRestriction = null;
             try
             {
                 int recordId = body.GetInt("id", null, 0);
@@ -197,7 +199,7 @@ namespace WadiAlAin.Infrastructure.Services
                 string? dataJson = body.GetStringOrNull("data_json", "dataJson");
                 string? title = body.GetStringOrNull("title");
                 string? notes = body.GetStringOrNull("notes");
-                string? clientUuid = body.GetStringOrNull("client_uuid", "clientUuid");
+                clientUuid = body.GetStringOrNull("client_uuid", "clientUuid");
                 int isCompliant = (body.GetBoolOrNull("is_compliant", "isCompliant") ?? (body.GetIntOrNull("is_compliant", "isCompliant") != 0)) ? 1 : 0;
                 string createdAt = body.GetString("created_at", "createdAt", null, DateTime.UtcNow.ToString("o"));
                 string status = body.GetString("status", null, null, "Draft");
@@ -208,7 +210,7 @@ namespace WadiAlAin.Infrastructure.Services
                     return Result<int>.Fail("غير مصرح: حساب المستخدم موقوف أو غير نشط.");
 
                 var caps = secCtx.Capabilities;
-                int? resolvedBranchRestriction = secCtx.GetEffectiveBranchId(effectiveBranchId);
+                resolvedBranchRestriction = secCtx.GetEffectiveBranchId(effectiveBranchId);
                 if (resolvedBranchRestriction.HasValue)
                     branchId = resolvedBranchRestriction.Value;
 
@@ -472,6 +474,27 @@ namespace WadiAlAin.Infrastructure.Services
 
                 return Result<int>.Ok(recordId, "تم حفظ السجل بنجاح.");
             }
+            catch (Microsoft.Data.SqlClient.SqlException sqlEx) when (
+                (sqlEx.Number == 2601 || sqlEx.Number == 2627) &&
+                !string.IsNullOrWhiteSpace(clientUuid))
+            {
+                trans.Rollback();
+                var existingByUuid = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                    "SELECT id, branch_id FROM dr_records WHERE client_uuid = @clientUuid",
+                    new { clientUuid });
+                if (existingByUuid != null)
+                {
+                    int existingId = Convert.ToInt32((object)existingByUuid.id);
+                    if (resolvedBranchRestriction.HasValue)
+                    {
+                        int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)existingByUuid.branch_id);
+                        if (recBranch != resolvedBranchRestriction.Value)
+                            return Result<int>.Fail("غير مصرح: معرّف السجل مسجل لمصنع آخر.");
+                    }
+                    return Result<int>.Ok(existingId, "تم حفظ السجل مسبقاً.");
+                }
+                return Result<int>.Fail($"حدث خطأ أثناء حفظ السجل: {sqlEx.Message}");
+            }
             catch (Exception ex)
             {
                 trans.Rollback();
@@ -495,9 +518,19 @@ namespace WadiAlAin.Infrastructure.Services
             });
         }
 
-        public async Task<IEnumerable<dynamic>> GetRecordApprovalsAsync(int recordId)
+        public async Task<IEnumerable<dynamic>> GetRecordApprovalsAsync(int recordId, int? effectiveBranchId = null)
         {
             using var conn = _db.CreateConnection();
+            if (effectiveBranchId.HasValue && effectiveBranchId.Value > 0)
+            {
+                var recordBranch = await conn.QuerySingleOrDefaultAsync<int?>(
+                    "SELECT branch_id FROM dr_records WHERE id = @RecordId",
+                    new { RecordId = recordId });
+                if (recordBranch.HasValue && recordBranch.Value > 0 && recordBranch.Value != effectiveBranchId.Value)
+                {
+                    return Enumerable.Empty<dynamic>();
+                }
+            }
             return await conn.QueryAsync<dynamic>(
                 "SELECT * FROM report_approvals WHERE entity_type = 'DynamicReport' AND record_id = @RecordId ORDER BY id",
                 new { RecordId = recordId });
@@ -960,6 +993,34 @@ namespace WadiAlAin.Infrastructure.Services
                 if (report == null)
                     return Result<bool>.Fail("لم يتم العثور على التقرير.");
 
+                var recordCount = await conn.ExecuteScalarAsync<int>(
+                    "SELECT COUNT(1) FROM dr_records WHERE report_id = @Id",
+                    new { Id = id }, trans);
+
+                if (recordCount > 0)
+                {
+                    await conn.ExecuteAsync(
+                        "UPDATE dr_reports SET is_active = 0 WHERE id = @Id",
+                        new { Id = id }, trans);
+
+                    trans.Commit();
+
+                    try
+                    {
+                        await _audit.LogActionAsync(
+                            "DynamicReportTemplate",
+                            id,
+                            "ArchiveTemplate",
+                            userId,
+                            username,
+                            JsonSerializer.Serialize(new { name = (string?)report.name, record_count = recordCount }),
+                            JsonSerializer.Serialize(new { is_active = 0 }));
+                    }
+                    catch { }
+
+                    return Result<bool>.Ok(true, "تم تعطيل/أرشفة التقرير مع الحفاظ على كافة السجلات التاريخية.");
+                }
+
                 // 1. Delete values for all records belonging to this report
                 await conn.ExecuteAsync(@"
                     DELETE FROM dr_values 
@@ -1026,20 +1087,32 @@ namespace WadiAlAin.Infrastructure.Services
             }
         }
 
-        public async Task<Result<bool>> DeleteRecordAsync(int id, int userId = 0, string username = "", string role = "")
+        public async Task<Result<bool>> DeleteRecordAsync(int id, int userId = 0, string username = "", string role = "", int? effectiveBranchId = null)
         {
             using var conn = _db.CreateConnection();
             conn.Open();
             using var trans = conn.BeginTransaction();
             try
             {
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role, effectiveBranchId);
+                if (!secCtx.IsActive)
+                    return Result<bool>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+
                 var record = await conn.QuerySingleOrDefaultAsync<dynamic>(
-                    "SELECT id, approval_status, status, created_by FROM dr_records WHERE id = @Id", new { Id = id }, trans);
+                    "SELECT id, branch_id, approval_status, status, created_by FROM dr_records WHERE id = @Id", new { Id = id }, trans);
 
                 if (record == null)
                     return Result<bool>.Fail("لم يتم العثور على السجل.");
 
-                var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
+                var caps = secCtx.Capabilities;
+                int? resolvedBranchRestriction = secCtx.GetEffectiveBranchId(effectiveBranchId);
+                if (resolvedBranchRestriction.HasValue)
+                {
+                    int recBranch = ApprovalSecurityHelper.ResolveRecordBranchId((object?)record.branch_id);
+                    if (recBranch != resolvedBranchRestriction.Value)
+                        return Result<bool>.Fail("غير مصرح لك بحذف سجل تابع لمصنع آخر.");
+                }
+
                 string existingStatus = (string?)record.approval_status ?? (string?)record.status ?? "Draft";
                 if (!caps.IsAdmin && !caps.IsGeneralManager)
                 {

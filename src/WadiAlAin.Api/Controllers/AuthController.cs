@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using WadiAlAin.Application.Common.Models;
 using WadiAlAin.Application.DTOs.Auth;
 using WadiAlAin.Application.Interfaces;
@@ -27,6 +28,8 @@ namespace WadiAlAin.Api.Controllers
             return Ok(Result<string>.Ok("سيرفر الجودة وقاعدة البيانات يعملان بنجاح.", "نجح الاتصال"));
         }
 
+        [AllowAnonymous]
+        [EnableRateLimiting("login")]
         [HttpPost("login")]
         public async Task<ActionResult<Result<LoginResponse>>> Login([FromBody] LoginRequest request)
         {
@@ -80,9 +83,15 @@ namespace WadiAlAin.Api.Controllers
 
         [Authorize]
         [HttpGet("users/{userId}/signature")]
-        public async Task<ActionResult<Result<UserSignatureDto>>> GetUserSignature(int userId)
+        public async Task<ActionResult<Result<UserSignatureDto?>>> GetUserSignature(int userId)
         {
-            var res = await _authService.GetSignatureAsync(userId);
+            var (actorUserId, _, role) = GetAuthenticatedUser();
+            if (actorUserId <= 0)
+                return Unauthorized(Result<UserSignatureDto?>.Fail("غير مصرح."));
+
+            var res = await _authService.GetUserSignatureAsync(actorUserId, role, userId);
+            if (!res.Success)
+                return MapFailureResult(res);
             return Ok(res);
         }
 

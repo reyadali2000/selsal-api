@@ -18,7 +18,11 @@ namespace WadiAlAin.Infrastructure.Authentication
         public string GenerateToken(int userId, string username, string role, int? branchId)
         {
             var jwtSettings = _config.GetSection("Jwt");
-            var keyString = jwtSettings["Key"] ?? "WadiAlAin_Quality_System_Super_Secret_Jwt_Key_2026_Secure_Token!";
+            var keyString = jwtSettings["Key"];
+            if (string.IsNullOrWhiteSpace(keyString) || Encoding.UTF8.GetByteCount(keyString) < 32)
+            {
+                throw new InvalidOperationException("Jwt:Key is missing or shorter than 32 bytes. Configure it via environment variable Jwt__Key.");
+            }
             var issuer = jwtSettings["Issuer"] ?? "WadiAlAin.Api";
             var audience = jwtSettings["Audience"] ?? "WadiAlAin.App";
             var expiryDays = int.TryParse(jwtSettings["ExpiryDays"], out var days) ? days : 30;

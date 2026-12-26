@@ -121,14 +121,17 @@ namespace WadiAlAin.Infrastructure.Services
                 string branchName = logElem.GetString("branchName", "branch_name", null, "مصنع أرتل");
                 int? shiftId = logElem.GetIntOrNull("shiftId", "shift_id");
                 string? shiftName = logElem.GetStringOrNull("shiftName", "shift_name");
-                int? createdByUserId = userId > 0 ? userId : logElem.GetIntOrNull("createdBy", "created_by");
+                int? createdByUserId = userId > 0 ? userId : null;
                 string reportCategory = logElem.GetString("reportCategory", "report_category", null, "Microbiological");
                 string waterType = logElem.GetString("waterType", "water_type", null, "Treated");
                 string batchNumber = logElem.GetString("batchNumber", "batch_number", null, "");
                 bool isCompliant = logElem.GetBool("isCompliant", "is_compliant", true);
                 string generalNotes = logElem.GetString("generalNotes", "general_notes", null, "");
                 string createdAt = logElem.GetString("createdAt", "created_at", null, DateTime.UtcNow.ToString("o"));
-                string approvalStatus = logElem.GetString("approvalStatus", "approval_status", null, "Pending_QS");
+                string requestedStatus = logElem.GetString("approvalStatus", "approval_status", null, "Pending_QS");
+                string approvalStatus = requestedStatus is "Draft" or "مسودة" or "Pending_QS" or "Pending_QM" or "Pending_QM_Decision"
+                    ? requestedStatus
+                    : "Pending_QS";
                 string? rejectionReason = logElem.GetStringOrNull("rejectionReason", "rejection_reason");
                 string waterSource = logElem.GetString("waterSource", "water_source", null, "");
                 string wellNumber = logElem.GetString("wellNumber", "well_number", null, "");
@@ -181,7 +184,7 @@ namespace WadiAlAin.Infrastructure.Services
                         WHERE batch_number = @batchNumber 
                           AND branch_id = @branchId 
                           AND report_category = @reportCategory 
-                          AND created_at >= DATEADD(minute, -3, GETUTCDATE())
+                          AND TRY_CONVERT(datetime2, created_at) >= DATEADD(minute, -3, SYSUTCDATETIME())
                         ORDER BY id DESC", new { batchNumber, branchId, reportCategory }, trans);
 
                     if (existingId.HasValue && existingId.Value > 0)
@@ -233,8 +236,9 @@ namespace WadiAlAin.Infrastructure.Services
                         return Result<int>.Fail($"لا يمكن تعديل بيانات التقرير في حالته الحالية ({existingStatus}).");
                     }
 
+                    // عند التحديث من شاشة الإدخال لا نسمح بالكتابة فوق قرارات الإدارة/الاعتمادات؛ تُمسح فقط عند دورة مراجعة جديدة
                     isNewReviewCycle = (existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
-                                       (approvalStatus is "Pending_QS" or "Pending_QM" or "Approved");
+                                       (approvalStatus is "Pending_QS" or "Pending_QM");
                     isResubmission = isNewReviewCycle ||
                                      ((existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
                                       approvalStatus == "Pending_QM_Decision");
@@ -253,7 +257,10 @@ namespace WadiAlAin.Infrastructure.Services
                             severity_level = @severityLevel, rejection_notes = @rejectionNotes, affected_products = @affectedProducts,
                             immediate_action = @immediateAction, corrective_action = @correctiveAction,
                             corrective_owner = @correctiveOwner, corrective_due_date = @correctiveDueDate,
-                            gm_decision = @gmDecision, gm_decision_by = @gmDecisionBy, gm_decision_at = @gmDecisionAt, gm_decision_notes = @gmDecisionNotes,
+                            gm_decision = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision END,
+                            gm_decision_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_by END,
+                            gm_decision_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_at END,
+                            gm_decision_notes = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_decision_notes END,
                             qm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE qm_approved_by END,
                             qm_approved_at = CASE WHEN @clearStamps = 1 THEN NULL ELSE qm_approved_at END,
                             gm_approved_by = CASE WHEN @clearStamps = 1 THEN NULL ELSE gm_approved_by END,
@@ -334,6 +341,8 @@ namespace WadiAlAin.Infrastructure.Services
                 }
                 else
                 {
+                    // عند الإنشاء الجديد يُمنع إدخال حالة اعتماد متقدمة أو قرارات إدارة قادمة من العميل
+                    if (approvalStatus == "Pending_QM_Decision") approvalStatus = "Pending_QS";
                     logId = await conn.QuerySingleAsync<int>(@"
                         INSERT INTO WaterQualityLogs (
                             branch_id, branch_name, shift_id, shift_name, created_by, report_category, water_type,
@@ -342,7 +351,7 @@ namespace WadiAlAin.Infrastructure.Services
                             product_name, bottle_size, production_date, sampling_time, sampling_location, produced_quantity,
                             is_isolated, is_hold_issued, is_reject_issued, micro_results_pending,
                             rejection_category, severity_level, rejection_notes, affected_products, immediate_action,
-                            corrective_action, corrective_owner, corrective_due_date, gm_decision, gm_decision_by, gm_decision_at, gm_decision_notes
+                            corrective_action, corrective_owner, corrective_due_date
                         ) VALUES (
                             @branchId, @branchName, @shiftId, @shiftName, @createdByUserId, @reportCategory, @waterType,
                             @batchNumber, @isCompliant, @generalNotes, @createdAt, @approvalStatus,
@@ -350,7 +359,7 @@ namespace WadiAlAin.Infrastructure.Services
                             @productName, @bottleSize, @productionDate, @samplingTime, @samplingLocation, @producedQuantity,
                             @isIsolated, @isHoldIssued, @isRejectIssued, @microResultsPending,
                             @rejectionCategory, @severityLevel, @rejectionNotes, @affectedProducts, @immediateAction,
-                            @correctiveAction, @correctiveOwner, @correctiveDueDate, @gmDecision, @gmDecisionBy, @gmDecisionAt, @gmDecisionNotes
+                            @correctiveAction, @correctiveOwner, @correctiveDueDate
                         );
                         SELECT CAST(SCOPE_IDENTITY() AS INT);", new
                     {
@@ -764,12 +773,12 @@ namespace WadiAlAin.Infrastructure.Services
                         return Result<bool>.Fail("غير مصرح لك بإدخال نتائج فحص لتقرير تابع لمصنع آخر.");
                 }
 
-                if (!string.IsNullOrWhiteSpace(role) || userId > 0)
-                {
-                    var caps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, trans, role);
-                    if (!caps.IsAdmin && !caps.IsGeneralManager && !caps.HasApproveQS && !caps.HasApproveQM && !caps.CanCorrectiveSubmit)
-                        return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية إدخال نتائج الفحص الميكروبيولوجي.");
-                }
+                var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, trans, userId, role, effectiveBranchId);
+                if (!secCtx.IsActive)
+                    return Result<bool>.Fail("غير مصرح: الحساب غير نشط أو غير موجود.");
+                var caps = secCtx.Capabilities;
+                if (!caps.IsAdmin && !caps.IsGeneralManager && !caps.HasApproveQS && !caps.HasApproveQM && !caps.CanCorrectiveSubmit)
+                    return Result<bool>.Fail($"دور المستخدم ({role}) لا يملك صلاحية إدخال نتائج الفحص الميكروبيولوجي.");
 
                 string previousStatus = !string.IsNullOrWhiteSpace((string?)existing.approval_status)
                     ? ((string)existing.approval_status).Trim()
@@ -792,13 +801,18 @@ namespace WadiAlAin.Infrastructure.Services
                 string? enteredBy = userId > 0 ? actorCtx.ActorStamp : body.GetStringOrNull("enteredBy", "EnteredBy");
                 string now = DateTime.UtcNow.ToString("o");
 
-                await conn.ExecuteAsync(@"
+                int updatedRows = await conn.ExecuteAsync(@"
                     UPDATE WaterQualityLogs SET 
                         micro_results_pending = 0,
                         micro_entered_by = @EnteredBy,
                         micro_entered_at = @Now,
                         approval_status = 'Pending_Micro_QM'
-                    WHERE id = @Id", new { Id = id, EnteredBy = enteredBy, Now = now }, trans);
+                    WHERE id = @Id AND approval_status = @PreviousStatus",
+                    new { Id = id, EnteredBy = enteredBy, Now = now, PreviousStatus = previousStatus }, trans);
+                if (updatedRows == 0)
+                {
+                    return Result<bool>.Fail("تغيرت حالة التقرير من قبل مستخدم آخر، يرجى تحديث الصفحة وإعادة المحاولة.");
+                }
 
                 if (body.TryGetProperty("results", out var resArr) && resArr.ValueKind == JsonValueKind.Array)
                 {

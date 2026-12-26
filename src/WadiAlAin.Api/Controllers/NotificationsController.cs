@@ -27,9 +27,7 @@ namespace WadiAlAin.Api.Controllers
             [FromQuery] bool? isRead)
         {
             var (_, _, authRole) = GetAuthenticatedUser();
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
-                ? targetRole
-                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveRole = GetEffectiveRole(authRole, targetRole, role);
             var effectiveBranchId = GetEffectiveBranchId(branchId);
 
             var notifs = await _notificationsService.GetNotificationsAsync(effectiveRole, effectiveBranchId, isRead);
@@ -43,9 +41,7 @@ namespace WadiAlAin.Api.Controllers
             [FromQuery] int? branchId)
         {
             var (_, _, authRole) = GetAuthenticatedUser();
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
-                ? targetRole
-                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveRole = GetEffectiveRole(authRole, targetRole, role);
             var effectiveBranchId = GetEffectiveBranchId(branchId);
 
             var res = await _notificationsService.GetUnreadCountAsync(effectiveRole, effectiveBranchId);
@@ -55,7 +51,23 @@ namespace WadiAlAin.Api.Controllers
         [HttpPost]
         public async Task<ActionResult<Result<int>>> CreateNotification([FromBody] JsonElement body)
         {
-            var res = await _notificationsService.CreateNotificationAsync(body);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            bool isSuperUser = IsSuperUser(authRole);
+
+            int? requestedBranch = body.TryGetProperty("branchId", out var b) && b.ValueKind == JsonValueKind.Number
+                ? b.GetInt32()
+                : (int?)null;
+            var effectiveBranchId = isSuperUser ? requestedBranch : GetEffectiveBranchId(requestedBranch);
+
+            var safeBody = body;
+            if (!isSuperUser && effectiveBranchId.HasValue)
+            {
+                var dict = JsonSerializer.Deserialize<Dictionary<string, object?>>(body.GetRawText()) ?? new();
+                dict["branchId"] = effectiveBranchId.Value;
+                safeBody = JsonSerializer.SerializeToElement(dict);
+            }
+
+            var res = await _notificationsService.CreateNotificationAsync(safeBody);
             if (!res.Success)
                 return BadRequest(res);
             return Ok(res);
@@ -64,7 +76,9 @@ namespace WadiAlAin.Api.Controllers
         [HttpPut("{id}/read")]
         public async Task<ActionResult<Result<bool>>> MarkAsRead(int id)
         {
-            var res = await _notificationsService.MarkAsReadAsync(id);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            var effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _notificationsService.MarkAsReadAsync(id, authRole, effectiveBranchId);
             if (!res.Success)
                 return NotFound(res);
             return Ok(res);
@@ -77,13 +91,25 @@ namespace WadiAlAin.Api.Controllers
             [FromQuery] int? branchId)
         {
             var (_, _, authRole) = GetAuthenticatedUser();
-            var effectiveRole = !string.IsNullOrWhiteSpace(targetRole)
-                ? targetRole
-                : (!string.IsNullOrWhiteSpace(role) ? role : authRole);
+            var effectiveRole = GetEffectiveRole(authRole, targetRole, role);
             var effectiveBranchId = GetEffectiveBranchId(branchId);
 
             var res = await _notificationsService.MarkAllAsReadAsync(effectiveRole, effectiveBranchId);
             return Ok(res);
+        }
+
+        private bool IsSuperUser(string? role) =>
+            string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(role, "GeneralManager", StringComparison.OrdinalIgnoreCase);
+
+        private string? GetEffectiveRole(string? authRole, string? targetRole, string? role)
+        {
+            if (IsSuperUser(authRole))
+            {
+                if (!string.IsNullOrWhiteSpace(targetRole)) return targetRole;
+                if (!string.IsNullOrWhiteSpace(role)) return role;
+            }
+            return authRole;
         }
 
         private (int userId, string username, string? role) GetAuthenticatedUser()
@@ -97,8 +123,7 @@ namespace WadiAlAin.Api.Controllers
         private int? GetEffectiveBranchId(int? requestedBranchId)
         {
             var role = User.FindFirst(ClaimTypes.Role)?.Value ?? "";
-            bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
-                               role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
+            bool isSuperUser = IsSuperUser(role);
 
             var branchClaim = User.FindFirst("branch_id")?.Value;
             if (!isSuperUser && int.TryParse(branchClaim, out int tokenBranchId) && tokenBranchId > 0)
@@ -112,7 +137,9 @@ namespace WadiAlAin.Api.Controllers
         [HttpDelete("{id}")]
         public async Task<ActionResult<Result<bool>>> DeleteNotification(int id)
         {
-            var res = await _notificationsService.DeleteNotificationAsync(id);
+            var (_, _, authRole) = GetAuthenticatedUser();
+            var effectiveBranchId = GetEffectiveBranchId(null);
+            var res = await _notificationsService.DeleteNotificationAsync(id, authRole, effectiveBranchId);
             if (!res.Success)
                 return NotFound(res);
             return Ok(res);

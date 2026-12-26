@@ -1,4 +1,4 @@
-﻿version: '3.8'
+version: '3.8'
 
 services:
   wadialain-api:
@@ -9,9 +9,8 @@ services:
     restart: always
     ports:
       - "5000:5000"
-    environment:
-      - ASPNETCORE_ENVIRONMENT=Production
-      - ConnectionStrings__DefaultConnection=Server=sqlserver,1433;Database=WadiAlAin_QualityDB;User Id=sa;Password=YourStrong@Password2026;TrustServerCertificate=True;
+    env_file:
+      - .env
     depends_on:
       - sqlserver
 

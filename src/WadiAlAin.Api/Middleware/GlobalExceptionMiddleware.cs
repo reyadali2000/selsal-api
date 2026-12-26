@@ -32,6 +32,9 @@ namespace WadiAlAin.Api.Middleware
 
         private async Task HandleExceptionAsync(HttpContext context, Exception exception)
         {
+            if (context.Response.HasStarted)
+                return;
+
             context.Response.ContentType = "application/json; charset=utf-8";
 
             var statusCode = exception switch

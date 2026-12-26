@@ -229,7 +229,8 @@ namespace WadiAlAin.Infrastructure.Services
 
             return currentStatus switch
             {
-                "Draft" or "Returned" or "مسودة" => nextStatus is "Draft" or "Pending_Lab" or "Pending_QS" or "Pending_QM" or "Approved",
+                "Draft" or "Returned" or "مسودة" => nextStatus is "Draft" or "Pending_Lab" or "Pending_QS" or "Pending_QM"
+                                                     || (isSingleLevel && nextStatus == "Approved"),
                 "Pending_Lab" => nextStatus is "Pending_QS" or "Pending_QM" or "Rejected" or "Corrective_In_Progress" or "Returned",
                 "Pending_QS" => nextStatus is "Pending_QM" or "Rejected" or "Corrective_In_Progress" or "Returned",
                 "Pending_QM" => nextStatus is "Pending_GM" or "Awaiting_Micro_Results" or "Rejected" or "Corrective_In_Progress" or "Pending_GM_Decision" or "Rejected_By_GM" or "Returned"
@@ -241,9 +242,9 @@ namespace WadiAlAin.Infrastructure.Services
                                          || (isSingleLevel && nextStatus is "Closed" or "Approved"),
                 "Pending_GM_Decision" => nextStatus is "Closed" or "Approved" or "Awaiting_Micro_Results" or "Corrective_In_Progress" or "Rejected_By_GM" or "Rejected_Final" or "Pending_QM",
                 "Awaiting_Micro_Results" or "Micro_Resample_Pending" or "Micro_Rejected" or "Micro_Corrective_In_Progress" => nextStatus is "Pending_Micro_QM" or "Pending_QM_Decision" or "Micro_Corrective_In_Progress" or "Micro_Resample_Pending",
-                "Pending_Micro_QM" => nextStatus is "Pending_Micro_GM" or "Micro_Rejected" or "Micro_Resample_Pending" or "Micro_Corrective_In_Progress" or "Rejected" or "Corrective_In_Progress"
+                "Pending_Micro_QM" => nextStatus is "Pending_Micro_GM" or "Micro_Rejected" or "Micro_Resample_Pending" or "Micro_Corrective_In_Progress"
                                       || (isSingleLevel && nextStatus is "Approved" or "Rejected_Final"),
-                "Pending_Micro_GM" => nextStatus is "Approved" or "Micro_Rejected" or "Micro_Resample_Pending" or "Micro_Corrective_In_Progress" or "Rejected" or "Corrective_In_Progress",
+                "Pending_Micro_GM" => nextStatus is "Approved" or "Micro_Rejected" or "Micro_Resample_Pending" or "Micro_Corrective_In_Progress",
                 _ => false
             };
         }

@@ -30,35 +30,35 @@ namespace WadiAlAin.Infrastructure.Services
 
         public async Task HandleWebSocketAsync(HttpContext context, WebSocket webSocket)
         {
-            var role = context.Request.Query["role"].ToString();
-            var branchStr = context.Request.Query["branchId"].ToString();
-            int? branchId = int.TryParse(branchStr, out var b) && b > 0 ? b : null;
-            var username = context.Request.Query["username"].ToString();
-
-            if (context.User?.Identity?.IsAuthenticated == true)
+            if (context.User?.Identity?.IsAuthenticated != true)
             {
-                var tokenRole = context.User.FindFirst(ClaimTypes.Role)?.Value;
-                if (!string.IsNullOrWhiteSpace(tokenRole))
-                    role = tokenRole;
+                await webSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Unauthorized", CancellationToken.None);
+                return;
+            }
 
-                var tokenUsername = context.User.FindFirst(ClaimTypes.Name)?.Value;
-                if (!string.IsNullOrWhiteSpace(tokenUsername))
-                    username = tokenUsername;
+            // استخلاص الهوية والدور والفرع حصراً من JWT الموثّق (عدم الوثوق بمعاملات الرابط)
+            var role = context.User.FindFirst(ClaimTypes.Role)?.Value?.Trim();
+            var username = context.User.FindFirst(ClaimTypes.Name)?.Value?.Trim();
+            if (string.IsNullOrWhiteSpace(role))
+            {
+                await webSocket.CloseAsync(WebSocketCloseStatus.PolicyViolation, "Missing role claim", CancellationToken.None);
+                return;
+            }
 
-                bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
-                                   role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
+            bool isSuperUser = role.Equals("Admin", StringComparison.OrdinalIgnoreCase) ||
+                               role.Equals("GeneralManager", StringComparison.OrdinalIgnoreCase);
 
-                var branchClaim = context.User.FindFirst("branch_id")?.Value;
-                if (!isSuperUser && int.TryParse(branchClaim, out var tokenBranchId) && tokenBranchId > 0)
-                {
-                    branchId = tokenBranchId;
-                }
+            int? branchId = null;
+            var branchClaim = context.User.FindFirst("branch_id")?.Value;
+            if (!isSuperUser && int.TryParse(branchClaim, out var tokenBranchId) && tokenBranchId > 0)
+            {
+                branchId = tokenBranchId;
             }
 
             var client = new ConnectedClient
             {
                 Socket = webSocket,
-                Role = string.IsNullOrWhiteSpace(role) ? null : role,
+                Role = role,
                 BranchId = branchId,
                 Username = string.IsNullOrWhiteSpace(username) ? null : username
             };
@@ -115,12 +115,18 @@ namespace WadiAlAin.Infrastructure.Services
                     continue;
                 }
 
+                // Fail closed: skip clients without a verified role claim
+                if (string.IsNullOrWhiteSpace(client.Role))
+                {
+                    continue;
+                }
+
                 // Filter by role if specified
                 if (!string.IsNullOrWhiteSpace(targetRole) && !string.Equals(targetRole, "All", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!string.IsNullOrWhiteSpace(client.Role) && 
-                        !string.Equals(client.Role, targetRole, StringComparison.OrdinalIgnoreCase) && 
-                        !string.Equals(client.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+                    if (!string.Equals(client.Role, targetRole, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(client.Role, "Admin", StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(client.Role, "GeneralManager", StringComparison.OrdinalIgnoreCase))
                     {
                         continue;
                     }

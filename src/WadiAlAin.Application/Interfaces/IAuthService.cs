@@ -10,6 +10,7 @@ namespace WadiAlAin.Application.Interfaces
         Task<Result<UserDto>> GetCurrentUserAsync(int userId);
         Task<Result<bool>> ChangePasswordAsync(int userId, ChangePasswordRequest request);
         Task<Result<UserSignatureDto?>> GetSignatureAsync(int userId);
+        Task<Result<UserSignatureDto?>> GetUserSignatureAsync(int actorUserId, string actorRole, int targetUserId);
         Task<Result<bool>> SaveSignatureAsync(int actorUserId, string actorRole, int targetUserId, UserSignatureDto dto);
         Task<Result<bool>> DeleteSignatureAsync(int actorUserId, string actorRole, int targetUserId);
         Task<Result<IEnumerable<dynamic>>> GetAllUsersAsync(int actorUserId, string actorRole, int? branchId);

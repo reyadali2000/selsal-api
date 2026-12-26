@@ -1,5 +1,5 @@
 # مرحلة التشغيل (Runtime Stage)
-FROM mcr.microsoft.com/dotnet/aspnet:6.0 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
 WORKDIR /app
 COPY publish/ .
 

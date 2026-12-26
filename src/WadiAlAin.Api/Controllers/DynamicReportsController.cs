@@ -95,7 +95,7 @@ namespace WadiAlAin.Api.Controllers
         [HttpGet("records/{id}/approvals")]
         public async Task<ActionResult<Result<IEnumerable<dynamic>>>> GetRecordApprovals(int id)
         {
-            var approvals = await _dynamicService.GetRecordApprovalsAsync(id);
+            var approvals = await _dynamicService.GetRecordApprovalsAsync(id, GetEffectiveBranchId(null));
             return Ok(Result<IEnumerable<dynamic>>.Ok(approvals));
         }
 
@@ -143,7 +143,7 @@ namespace WadiAlAin.Api.Controllers
         public async Task<ActionResult<Result<bool>>> DeleteRecord(int id)
         {
             var (userId, username, role) = GetAuthenticatedUser();
-            var res = await _dynamicService.DeleteRecordAsync(id, userId, username, role);
+            var res = await _dynamicService.DeleteRecordAsync(id, userId, username, role, GetEffectiveBranchId(null));
             if (!res.Success)
             {
                 if (res.Message.Contains("غير مصرح") || res.Message.Contains("لا يملك صلاحية")) return StatusCode(403, res);

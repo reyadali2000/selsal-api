@@ -104,7 +104,10 @@ namespace WadiAlAin.Infrastructure.Services
                 string createdAt = body.GetString("createdAt", "created_at", null, DateTime.UtcNow.ToString("o"));
                 string supervisorName = body.GetString("supervisorName", "supervisor_name", null, "أخصائي الجودة");
                 int employeeCount = body.GetInt("employeeCount", "employee_count", 0);
-                string approvalStatus = body.GetString("approvalStatus", "approval_status", null, "Pending_QS");
+                string requestedStatus = body.GetString("approvalStatus", "approval_status", null, "Pending_QS");
+                string approvalStatus = requestedStatus is "Draft" or "مسودة" or "Pending_QS" or "Pending_QM" or "Pending_QM_Decision"
+                    ? requestedStatus
+                    : "Pending_QS";
                 int branchId = body.GetInt("branchId", "branch_id", 1);
                 if (effectiveBranchId.HasValue)
                     branchId = effectiveBranchId.Value;
@@ -158,7 +161,7 @@ namespace WadiAlAin.Infrastructure.Services
                         return Result<int>.Fail($"لا يمكن تعديل بيانات التقرير في حالته الحالية ({existingStatus}).");
 
                     isNewReviewCycle = (existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
-                                       (approvalStatus is "Pending_QS" or "Pending_QM" or "Approved");
+                                       (approvalStatus is "Pending_QS" or "Pending_QM");
                     isResubmission = isNewReviewCycle ||
                                      ((existingStatus is "Rejected" or "Returned" or "Corrective_In_Progress") &&
                                       approvalStatus == "Pending_QM_Decision");
@@ -221,6 +224,15 @@ namespace WadiAlAin.Infrastructure.Services
                 }
                 else
                 {
+                    if (approvalStatus == "Pending_QM_Decision") approvalStatus = "Pending_QS";
+                    if (userId > 0)
+                    {
+                        var actorFullName = await conn.QuerySingleOrDefaultAsync<string?>(
+                            "SELECT full_name FROM Users WHERE id = @Id",
+                            new { Id = userId }, trans);
+                        if (!string.IsNullOrWhiteSpace(actorFullName))
+                            supervisorName = actorFullName.Trim();
+                    }
                     reportId = await conn.QuerySingleAsync<int>(@"
                         INSERT INTO HygieneReports (
                             created_at, supervisor_name, employee_count, approval_status, branch_id, branch_name, shift_id, shift_name

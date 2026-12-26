@@ -173,6 +173,67 @@ namespace WadiAlAin.Infrastructure.Services
             return Result<UserSignatureDto?>.Ok(sig);
         }
 
+        public async Task<Result<UserSignatureDto?>> GetUserSignatureAsync(int actorUserId, string actorRole, int targetUserId)
+        {
+            if (actorUserId <= 0 || targetUserId <= 0)
+                return Result<UserSignatureDto?>.Fail("غير مصرح: هوية المستخدم غير صالحة.");
+
+            using var conn = _db.CreateConnection();
+            var secCtx = await ApprovalSecurityHelper.GetUserSecurityContextAsync(conn, null, actorUserId, actorRole);
+            if (!secCtx.IsActive)
+                return Result<UserSignatureDto?>.Fail("غير مصرح: الحساب غير نشط.");
+
+            if (targetUserId != actorUserId && !secCtx.IsSuperUser)
+            {
+                var target = await conn.QuerySingleOrDefaultAsync<dynamic>(
+                    "SELECT branch_id FROM Users WHERE id = @Id",
+                    new { Id = targetUserId });
+                if (target == null)
+                    return Result<UserSignatureDto?>.Ok(null);
+
+                int? targetBranchId = target.branch_id == null ? null : Convert.ToInt32(target.branch_id);
+                // يُسمح بجلب توقيع موقّعي نفس الفرع أو الموقّعين العامّين (branch_id IS NULL مثل مدير الجودة العام)
+                if (secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0 &&
+                    targetBranchId.HasValue && targetBranchId.Value > 0 &&
+                    targetBranchId.Value != secCtx.BranchId.Value)
+                {
+                    return Result<UserSignatureDto?>.Fail("غير مصرح: لا يمكنك الوصول لتوقيع مستخدم تابع لفرع آخر.");
+                }
+            }
+
+            return await GetSignatureAsync(targetUserId);
+        }
+
+        private static bool IsSupportedSignatureImage(byte[] bytes)
+        {
+            if (bytes.Length >= 8 &&
+                bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+                bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A)
+                return true; // PNG
+            if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                return true; // JPEG
+            if (bytes.Length >= 12 &&
+                bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46 &&
+                bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50)
+                return true; // WebP
+            return false;
+        }
+
+        private static bool ContainsPrivilegedPermission(string? permissionsJson)
+        {
+            if (string.IsNullOrWhiteSpace(permissionsJson)) return false;
+            try
+            {
+                var list = JsonSerializer.Deserialize<List<string>>(permissionsJson);
+                return list != null && list.Any(p =>
+                    string.Equals(p?.Trim(), "admin", StringComparison.OrdinalIgnoreCase));
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         private static bool IsPrivilegedSystemRole(string? role)
         {
             string raw = (role ?? string.Empty).Trim();
@@ -258,9 +319,14 @@ namespace WadiAlAin.Infrastructure.Services
                 return Result<bool>.Fail("صيغة بيانات التوقيع غير صالحة.");
             }
 
+            if (!IsSupportedSignatureImage(decodedBytes))
+                return Result<bool>.Fail("صيغة صورة التوقيع غير مدعومة (المسموح: PNG / JPEG / WebP).");
+
             string computedHash = Convert.ToHexString(SHA256.HashData(decodedBytes)).ToLowerInvariant();
             string effectiveType = string.IsNullOrWhiteSpace(dto.SignatureType) ? "drawn_png" : dto.SignatureType.Trim();
 
+            conn.Open();
+            using var tx = conn.BeginTransaction();
             await conn.ExecuteAsync(@"
                 UPDATE user_signatures SET is_active = 0, updated_at = @Now WHERE user_id = @UserId;
                 IF EXISTS (SELECT 1 FROM user_signatures WHERE user_id = @UserId)
@@ -285,7 +351,9 @@ namespace WadiAlAin.Infrastructure.Services
                     SignatureData = cleanBase64,
                     SignatureHash = computedHash,
                     Now = DateTime.UtcNow.ToString("o")
-                });
+                },
+                transaction: tx);
+            tx.Commit();
 
             return Result<bool>.Ok(true, "تم حفظ التوقيع الرقمي بنجاح.");
         }
@@ -339,7 +407,7 @@ namespace WadiAlAin.Infrastructure.Services
                 SELECT id, branch_id, full_name, username, role, email, phone, job_title, is_active, avatar_color, created_at, last_login
                 FROM Users";
             if (effectiveBranchId.HasValue)
-                sql += " WHERE branch_id = @BranchId OR branch_id IS NULL";
+                sql += " WHERE branch_id = @BranchId";
             sql += " ORDER BY id";
 
             var users = await conn.QueryAsync<dynamic>(sql, new { BranchId = effectiveBranchId });
@@ -353,10 +421,11 @@ namespace WadiAlAin.Infrastructure.Services
             if (!secCtx.IsActive)
                 return Result<IEnumerable<dynamic>>.Fail("غير مصرح: الحساب غير نشط.");
 
+            // لا نستبعد المستخدمين المعطّلين (is_active = 0) من دليل الموقّعين حتى تبقى
+            // التواقيع الأصلية للمعتمدين السابقين ظاهرة على التقارير التاريخية عبر جميع الأجهزة.
             const string sql = @"
                 SELECT id, branch_id, full_name, username, role, job_title, is_active
                 FROM Users
-                WHERE COALESCE(is_active, 1) = 1
                 ORDER BY id";
 
             var signers = await conn.QueryAsync<dynamic>(sql);
@@ -390,9 +459,9 @@ namespace WadiAlAin.Infrastructure.Services
                     return Result<int>.Fail("غير مصرح: لا يمكن تعديل حساب مدير النظام أو المدير العام إلا من قبل الإدارة العليا.");
 
                 if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0 &&
-                    existingBranchId.HasValue && existingBranchId.Value > 0 && existingBranchId.Value != secCtx.BranchId.Value)
+                    (!existingBranchId.HasValue || existingBranchId.Value <= 0 || existingBranchId.Value != secCtx.BranchId.Value))
                 {
-                    return Result<int>.Fail("غير مصرح: لا يمكنك تعديل مستخدم يتبع فرعاً آخر.");
+                    return Result<int>.Fail("غير مصرح: لا يمكنك تعديل مستخدم عام أو تابع لفرع آخر.");
                 }
 
                 string? rawFullName = body.GetStringOrNull("fullName", "full_name");
@@ -415,6 +484,12 @@ namespace WadiAlAin.Infrastructure.Services
 
                 if (!secCtx.IsSuperUser && IsPrivilegedSystemRole(role) && !string.Equals(role, existingRole, StringComparison.OrdinalIgnoreCase))
                     return Result<int>.Fail("غير مصرح: لا يمكنك ترقية مستخدم إلى دور مسؤول النظام أو المدير العام.");
+                if (!secCtx.IsSuperUser && !string.Equals(role, existingRole, StringComparison.OrdinalIgnoreCase))
+                {
+                    var updatedRoleCaps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, null, role);
+                    if (updatedRoleCaps.IsAdmin || updatedRoleCaps.IsGeneralManager)
+                        return Result<int>.Fail("غير مصرح: لا يمكنك ترقية مستخدم إلى دور يمتلك صلاحيات الإدارة العليا.");
+                }
 
                 bool hasBranchProp = body.TryGetProperty("branchId", out var bProp) || body.TryGetProperty("branch_id", out bProp);
                 int? branchId = existingBranchId;
@@ -487,6 +562,12 @@ namespace WadiAlAin.Infrastructure.Services
 
                 if (!secCtx.IsSuperUser && IsPrivilegedSystemRole(role))
                     return Result<int>.Fail("غير مصرح: لا يمكنك إنشاء حساب بدور مسؤول النظام أو المدير العام.");
+                if (!secCtx.IsSuperUser)
+                {
+                    var newRoleCaps = await ApprovalSecurityHelper.GetRoleCapabilitiesAsync(conn, null, role);
+                    if (newRoleCaps.IsAdmin || newRoleCaps.IsGeneralManager)
+                        return Result<int>.Fail("غير مصرح: لا يمكنك إسناد دور يمتلك صلاحيات الإدارة العليا.");
+                }
 
                 int? branchId = body.GetIntOrNull("branchId", "branch_id");
                 if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0)
@@ -499,7 +580,10 @@ namespace WadiAlAin.Infrastructure.Services
                 string? jobTitle = body.GetStringOrNull("jobTitle", "job_title");
                 bool isActive = body.GetBool("isActive", "is_active", true);
 
-                string hash = PasswordHasher.HashPassword(string.IsNullOrWhiteSpace(password) ? "123456" : password);
+                if (string.IsNullOrWhiteSpace(password) || password.Length < 6)
+                    return Result<int>.Fail("كلمة المرور مطلوبة ويجب ألا تقل عن 6 أحرف.");
+
+                string hash = PasswordHasher.HashPassword(password);
                 int newId = await conn.QuerySingleAsync<int>(@"
                     INSERT INTO Users (full_name, username, password_hash, role, branch_id, email, phone, job_title, is_active, created_at)
                     VALUES (@FullName, @Username, @Hash, @Role, @BranchId, @Email, @Phone, @JobTitle, @IsActive, @Now);
@@ -542,9 +626,9 @@ namespace WadiAlAin.Infrastructure.Services
                 return Result<bool>.Fail("غير مصرح: لا يمكن تغيير حالة حساب الإدارة العليا.");
 
             if (!secCtx.IsSuperUser && secCtx.BranchId.HasValue && secCtx.BranchId.Value > 0 &&
-                targetBranchId.HasValue && targetBranchId.Value > 0 && targetBranchId.Value != secCtx.BranchId.Value)
+                (!targetBranchId.HasValue || targetBranchId.Value <= 0 || targetBranchId.Value != secCtx.BranchId.Value))
             {
-                return Result<bool>.Fail("غير مصرح: لا يمكنك تغيير حالة مستخدم يتبع فرعاً آخر.");
+                return Result<bool>.Fail("غير مصرح: لا يمكنك تغيير حالة مستخدم عام أو تابع لفرع آخر.");
             }
 
             await conn.ExecuteAsync("UPDATE Users SET is_active = @IsActive WHERE id = @Id", new { IsActive = isActive ? 1 : 0, Id = id });
@@ -589,8 +673,14 @@ namespace WadiAlAin.Infrastructure.Services
 
                 bool isSystem = existing.is_system != null && Convert.ToInt32(existing.is_system) == 1;
                 string existingCode = Convert.ToString(existing.code) ?? string.Empty;
+                if (isSystem && !secCtx.IsSuperUser)
+                    return Result<bool>.Fail("غير مصرح: لا يمكن تعديل الأدوار الأساسية للنظام إلا من قبل الإدارة العليا.");
+
                 if (isSystem || string.IsNullOrWhiteSpace(code))
                     code = existingCode;
+
+                if (!secCtx.IsSuperUser && hasPermissions && ContainsPrivilegedPermission(permissionsJson))
+                    return Result<bool>.Fail("غير مصرح: لا يمكنك منح صلاحية مسؤول النظام (admin).");
 
                 if (string.IsNullOrWhiteSpace(title))
                     title = Convert.ToString(existing.title) ?? existingCode;
@@ -629,6 +719,9 @@ namespace WadiAlAin.Infrastructure.Services
                 if (string.IsNullOrWhiteSpace(permissionsJson))
                     permissionsJson = "[]";
 
+                if (!secCtx.IsSuperUser && (IsPrivilegedSystemRole(code) || ContainsPrivilegedPermission(permissionsJson)))
+                    return Result<bool>.Fail("غير مصرح: لا يمكنك إنشاء دور بصلاحيات الإدارة العليا (admin).");
+
                 await conn.QuerySingleAsync<int>(@"
                     INSERT INTO CustomRoles (code, title, description, color, icon_name, permissions_json, is_system, created_at)
                     VALUES (@Code, @Title, @Description, @Color, @IconName, @PermissionsJson, 0, @Now);
@@ -658,6 +751,13 @@ namespace WadiAlAin.Infrastructure.Services
             bool isSystem = role.is_system != null && Convert.ToInt32(role.is_system) == 1;
             if (isSystem)
                 return Result<bool>.Fail("لا يمكن حذف الأدوار الأساسية للنظام.");
+
+            string roleCode = Convert.ToString(role.code) ?? string.Empty;
+            int assignedCount = await conn.ExecuteScalarAsync<int>(
+                "SELECT COUNT(1) FROM Users WHERE LOWER(role) = LOWER(@RoleCode)",
+                new { RoleCode = roleCode });
+            if (assignedCount > 0)
+                return Result<bool>.Fail("لا يمكن حذف هذا الدور لأنه مرتبط بمستخدمين حاليين.");
 
             await conn.ExecuteAsync("DELETE FROM CustomRoles WHERE id = @Id AND COALESCE(is_system, 0) = 0", new { Id = id });
             return Result<bool>.Ok(true, "تم حذف الدور بنجاح.");
